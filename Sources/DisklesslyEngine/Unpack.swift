@@ -60,7 +60,11 @@ extension DisklesslyEngine {
             if appDataStore.record(manifest.bundleId).state == .offloaded {
                 throw DisklesslyError.usage("\(manifest.name)'s data is in the repo; a copy elsewhere would open without it. Run disklessly data disable \(manifest.name) first.")
             }
-            try unpackCopy(manifest, directory: directory)
+            // Prefetch and extract use the locked helper. Keep this outer boundary
+            // so eviction and launch cannot unlink the image between those steps.
+            try restore.withLock(manifest.bundleId) {
+                try unpackCopy(manifest, directory: directory)
+            }
             return
         }
         // Held from preflight through install, so a stub click (which takes the same
