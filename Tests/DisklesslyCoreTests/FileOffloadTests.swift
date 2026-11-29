@@ -297,6 +297,54 @@ final class FileOffloadTests: XCTestCase {
                       "a deleted placeholder is pruned after the reconciliation reads it")
     }
 
+    func testRegistryDiscoveryDoesNotUseTheWholeHomeAsARoot() throws {
+        let engine = try engine()
+        let original = try write("Downloads/movie.mov", bytes: 50_000)
+        let result = try engine.offloadFile(original.path)
+        let records = OffloadedFileRegistry.load(stateDir: engine.config.stateDir)
+        XCTAssertEqual(records.map(\.id), [result.placeholder.id])
+        try FileManager.default.createDirectory(
+            at: home.appendingPathComponent("Library/Private"),
+            withIntermediateDirectories: true
+        )
+
+        let discovery = OffloadedFileRegistry.managedDiscoveryRoots(records: records, roots: [home.path])
+
+        XCTAssertFalse(discovery.roots.contains(home.path), "the home root must not be walked recursively")
+        XCTAssertTrue(discovery.roots.contains(home.appendingPathComponent("Downloads").path))
+        XCTAssertFalse(discovery.roots.contains(home.appendingPathComponent("Library").path))
+    }
+
+    func testUnreadablePlaceholderIsKeptInTheRegistry() throws {
+        let engine = try engine()
+        let original = try write("Downloads/movie.mov", bytes: 50_000)
+        let result = try engine.offloadFile(original.path)
+        let placeholder = URL(fileURLWithPath: result.placeholderPath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: placeholder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: placeholder.path) }
+        guard (try? Data(contentsOf: placeholder)) == nil else {
+            throw XCTSkip("this process can still read a 000-mode file")
+        }
+
+        XCTAssertEqual(engine.offloadedFileCount(), 1, "an unreadable placeholder is not proof of deletion")
+        XCTAssertEqual(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).count, 1,
+                       "the registry entry must not be removed on a transient read failure")
+    }
+
+    func testMalformedCandidateDoesNotPruneMissingRecord() throws {
+        let engine = try engine()
+        let original = try write("Downloads/movie.mov", bytes: 50_000)
+        let result = try engine.offloadFile(original.path)
+        try FileManager.default.removeItem(at: URL(fileURLWithPath: result.placeholderPath))
+        try Data("not a placeholder".utf8).write(
+            to: home.appendingPathComponent("Downloads/bad.disklessly")
+        )
+
+        XCTAssertEqual(engine.offloadedFileCount(), 0)
+        XCTAssertEqual(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).count, 1,
+                       "a scan that could not inspect every candidate must not prune the record")
+    }
+
     func testTrashRefusesLibraryStandardFoldersAndOpenFolders() throws {
         var engine = try engine()
         try write("Library/Application Support/Foo/data.bin", bytes: 10)

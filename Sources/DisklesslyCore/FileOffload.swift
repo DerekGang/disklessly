@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The small file left where an offloaded file or folder was: `Name.ext.disklessly`.
 /// It holds everything `disklessly fetch` needs, so it still works after the local registry is gone.
@@ -255,47 +260,60 @@ public enum OffloadedFileRegistry {
     }
 
     /// Records whose placeholder is still on disk. A placeholder's stable id is its
-    /// identity, so a renamed or moved placeholder keeps its record live and its path
-    /// is reconciled. A deleted placeholder no longer counts.
+    /// identity, so a renamed or moved placeholder keeps its record live when discovery
+    /// finds it under one of the managed home roots. A deleted placeholder no longer counts.
+    ///
+    /// `roots` are home roots, not arbitrary filesystem roots. Discovery is deliberately
+    /// bounded to the standard home folders and the top-level roots of known records;
+    /// status and license checks must not walk the whole home tree.
     public static func live(stateDir: String, roots: [String] = []) -> [OffloadedFileRecord] {
         let records = load(stateDir: stateDir)
         guard !records.isEmpty else { return [] }
 
-        let currentPaths = records.map { validPlaceholderPath($0.placeholderPath, id: $0.id) }
-        if currentPaths.allSatisfy({ $0 != nil }) {
+        let inspections = records.map { inspectPlaceholder($0.placeholderPath, id: $0.id) }
+        let needsDiscovery = inspections.contains {
+            if case .absent = $0 { return true }
+            return false
+        }
+        if !needsDiscovery {
             return records
         }
 
-        var searchRoots = roots.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
-        for record in records {
-            let parent = URL(fileURLWithPath: record.placeholderPath).deletingLastPathComponent().standardizedFileURL.path
-            let covered = searchRoots.contains { root in
-                parent == root || parent.hasPrefix(root.hasSuffix("/") ? root : root + "/")
-            }
-            if !covered { searchRoots.append(parent) }
-        }
-        let candidates = placeholderPathsByID(roots: searchRoots)
+        let search = managedDiscoveryRoots(records: records, roots: roots)
+        let candidates = placeholderPathsByID(roots: search.roots)
+        let complete = search.complete && candidates.complete
         var moves: [String: String] = [:]
+        var missingIDs = Set<String>()
         var seenIDs = Set<String>()
         var live: [OffloadedFileRecord] = []
         for (index, var record) in records.enumerated() {
             guard seenIDs.insert(record.id).inserted else { continue }
-            if let path = currentPaths[index] {
+            switch inspections[index] {
+            case .live(let path):
                 record.placeholderPath = path
                 live.append(record)
-                continue
+            case .unavailable:
+                // A permission, read or malformed-placeholder error is not proof of
+                // deletion. Keep the record and err on the side of counting it.
+                live.append(record)
+            case .absent:
+                guard let moved = candidates.pathsByID[record.id]?.sorted().first(where: { $0 != record.placeholderPath }) else {
+                    if complete, isCovered(record.placeholderPath, by: search.roots) {
+                        missingIDs.insert(record.id)
+                    }
+                    continue
+                }
+                record.placeholderPath = moved
+                moves[record.id] = moved
+                live.append(record)
             }
-            guard let moved = candidates[record.id]?.sorted().first(where: { $0 != record.placeholderPath }) else { continue }
-            record.placeholderPath = moved
-            moves[record.id] = moved
-            live.append(record)
         }
 
         let liveIDs = Set(live.map(\.id))
-        let missingIDs = Set(records.map(\.id)).subtracting(liveIDs)
-        if !moves.isEmpty || !missingIDs.isEmpty {
+        let staleIDs = missingIDs.subtracting(liveIDs)
+        if !moves.isEmpty || !staleIDs.isEmpty {
             try? update(stateDir: stateDir) { records in
-                records.removeAll { missingIDs.contains($0.id) }
+                records.removeAll { staleIDs.contains($0.id) }
                 for index in records.indices {
                     if let moved = moves[records[index].id] { records[index].placeholderPath = moved }
                 }
@@ -304,48 +322,154 @@ public enum OffloadedFileRegistry {
         return live
     }
 
-    private static func validPlaceholderPath(_ path: String, id: String) -> String? {
-        var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        guard let placeholder = try? FilePlaceholder.read(url), placeholder.id == id else { return nil }
-        return url.path
+    private enum PlaceholderInspection {
+        case live(String)
+        case absent
+        case unavailable
     }
 
-    private static func placeholderPathsByID(roots: [String]) -> [String: [String]] {
+    private static func inspectPlaceholder(_ path: String, id: String) -> PlaceholderInspection {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return .absent }
+            return .unavailable
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { return .absent }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        do {
+            let placeholder = try FilePlaceholder.read(url)
+            return placeholder.id == id ? .live(url.path) : .absent
+        } catch {
+            return .unavailable
+        }
+    }
+
+    struct DiscoveryRoots {
+        var roots: [String]
+        var complete: Bool
+    }
+
+    private static let standardHomeChildren = ["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures"]
+
+    /// The directories discovery may inspect: standard home folders plus the top-level
+    /// roots of records we already know. This avoids a recursive walk of the home tree.
+    static func managedDiscoveryRoots(records: [OffloadedFileRecord], roots: [String]) -> DiscoveryRoots {
+        var result = Set<String>()
+        var complete = true
+
+        func addDirectory(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                if errno != ENOENT && errno != ENOTDIR { complete = false }
+                return
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else { return }
+            result.insert(URL(fileURLWithPath: url.path).standardizedFileURL.path)
+        }
+
+        if roots.isEmpty {
+            for record in records {
+                addDirectory(URL(fileURLWithPath: record.placeholderPath).deletingLastPathComponent())
+            }
+        } else {
+            for raw in roots {
+                let home = URL(fileURLWithPath: raw).standardizedFileURL
+                for name in standardHomeChildren {
+                    let child = home.appendingPathComponent(name)
+                    addDirectory(child)
+                }
+                for record in records {
+                    let path = URL(fileURLWithPath: record.placeholderPath).standardizedFileURL.path
+                    let prefix = home.path.hasSuffix("/") ? home.path : home.path + "/"
+                    guard path.hasPrefix(prefix), path != home.path else { continue }
+                    let rest = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: true)
+                    guard let top = rest.first.map(String.init),
+                          !top.hasPrefix("."),
+                          !FileOffloadPolicy.skippedHomeChildren.contains(top),
+                          !FileOffloadPolicy.skipsFolder(name: top) else { continue }
+                    addDirectory(home.appendingPathComponent(top))
+                }
+            }
+        }
+        return DiscoveryRoots(roots: result.sorted(), complete: complete)
+    }
+
+    private struct PlaceholderDiscovery {
+        var pathsByID: [String: [String]]
+        var complete: Bool
+    }
+
+    private final class ScanState {
+        var complete = true
+    }
+
+    private static func placeholderPathsByID(roots: [String]) -> PlaceholderDiscovery {
         let fm = FileManager.default
+        let state = ScanState()
         var seenRoots: Set<String> = []
         var seenPaths: Set<String> = []
         var result: [String: [String]] = [:]
         for raw in roots {
             let root = URL(fileURLWithPath: raw).standardizedFileURL
-            let rootValues = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            var rootInfo = stat()
+            guard lstat(root.path, &rootInfo) == 0 else {
+                if errno != ENOENT && errno != ENOTDIR { state.complete = false }
+                continue
+            }
+            guard rootInfo.st_mode & S_IFMT == S_IFDIR else { continue }
             guard seenRoots.insert(root.path).inserted,
-                  rootValues?.isDirectory == true,
-                  rootValues?.isSymbolicLink != true,
                   let walker = fm.enumerator(
                     at: root,
                     includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                     options: [.skipsPackageDescendants],
-                    errorHandler: { _, _ in true }
-                  ) else { continue }
+                    errorHandler: { _, _ in
+                        state.complete = false
+                        return true
+                    }
+                  ) else {
+                state.complete = false
+                continue
+            }
             while let url = walker.nextObject() as? URL {
-                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if values?.isSymbolicLink == true {
-                    if values?.isDirectory == true { walker.skipDescendants() }
+                let values: URLResourceValues?
+                do {
+                    values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                } catch {
+                    state.complete = false
                     continue
                 }
-                if values?.isDirectory == true {
-                    if url.lastPathComponent == ".Trash" { walker.skipDescendants() }
+                guard let values else {
+                    state.complete = false
+                    continue
+                }
+                if values.isSymbolicLink == true {
+                    if values.isDirectory == true { walker.skipDescendants() }
+                    continue
+                }
+                if values.isDirectory == true {
+                    if url.lastPathComponent == ".Trash" || FileOffloadPolicy.skipsFolder(name: url.lastPathComponent) {
+                        walker.skipDescendants()
+                    }
                     continue
                 }
                 guard url.pathExtension == FilePlaceholder.fileExtension,
-                      seenPaths.insert(url.path).inserted,
-                      let placeholder = try? FilePlaceholder.read(url) else { continue }
-                result[placeholder.id, default: []].append(url.path)
+                      seenPaths.insert(url.path).inserted else { continue }
+                do {
+                    let placeholder = try FilePlaceholder.read(url)
+                    result[placeholder.id, default: []].append(url.path)
+                } catch {
+                    state.complete = false
+                }
             }
         }
-        return result
+        return PlaceholderDiscovery(pathsByID: result, complete: state.complete)
+    }
+
+    private static func isCovered(_ path: String, by roots: [String]) -> Bool {
+        let value = URL(fileURLWithPath: path).standardizedFileURL.path
+        return roots.contains { root in
+            value == root || value.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+        }
     }
 
     private static let lock = NSLock()
