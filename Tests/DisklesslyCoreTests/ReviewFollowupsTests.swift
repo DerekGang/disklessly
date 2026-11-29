@@ -2,6 +2,9 @@ import XCTest
 import Foundation
 import DisklesslyCore
 @testable import DisklesslyEngine
+#if os(macOS)
+import Darwin
+#endif
 
 final class ReviewFollowupsTests: XCTestCase {
     func testGcDryRunPrintsTrashLegacyAndLruWithoutMoving() throws {
@@ -92,6 +95,57 @@ final class ReviewFollowupsTests: XCTestCase {
         XCTAssertTrue(result.out.contains("lru"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("devices").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("trash").path))
+    }
+
+    func testPasswordPromptRestoresEchoWhenInterrupted() throws {
+        let binary = try cliBinary()
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        XCTAssertEqual(openpty(&master, &slave, nil, nil, nil), 0)
+        defer {
+            if master >= 0 { close(master) }
+            if slave >= 0 { close(slave) }
+        }
+        let before = try XCTUnwrap(termiosValue(slave))
+        XCTAssertNotEqual(before.c_lflag & tcflag_t(ECHO), 0)
+
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["backend", "add", "webdav", "--url", "https://example.com", "--user", "u", "--password-stdin"]
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("disklessly-password-\(UUID().uuidString)")
+        var environment = ProcessInfo.processInfo.environment
+        environment["HOME"] = root.path
+        environment["DISKLESSLY_HOME"] = root.path
+        environment["DISKLESSLY_STATE_DIR"] = root.appendingPathComponent("state").path
+        process.environment = environment
+        process.standardInput = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+        process.standardOutput = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+        process.standardError = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+        try process.run()
+
+        var output = Data()
+        let deadline = Date().addingTimeInterval(10)
+        while !output.contains(Data("Password: ".utf8)), Date() < deadline {
+            var descriptor = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+            guard poll(&descriptor, 1, 200) > 0 else { continue }
+            let chunk = try FileHandle(fileDescriptor: master, closeOnDealloc: false).read(upToCount: 4096) ?? Data()
+            if chunk.isEmpty { break }
+            output.append(chunk)
+        }
+        XCTAssertTrue(output.contains(Data("Password: ".utf8)))
+        XCTAssertEqual(try XCTUnwrap(termiosValue(slave)).c_lflag & tcflag_t(ECHO), 0)
+
+        kill(process.processIdentifier, SIGINT)
+        process.waitUntilExit()
+        let after = try XCTUnwrap(termiosValue(slave))
+        XCTAssertEqual(after.c_lflag & tcflag_t(ECHO), before.c_lflag & tcflag_t(ECHO))
+    }
+    #endif
+
+    #if os(macOS)
+    private func termiosValue(_ descriptor: Int32) -> termios? {
+        var value = termios()
+        return tcgetattr(descriptor, &value) == 0 ? value : nil
     }
     #endif
 
