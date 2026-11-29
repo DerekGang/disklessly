@@ -293,6 +293,8 @@ final class FileOffloadTests: XCTestCase {
 
         try FileManager.default.removeItem(at: moved)
         XCTAssertEqual(engine.offloadedFileCount(), 0)
+        XCTAssertTrue(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).isEmpty,
+                      "a deleted placeholder is pruned after the reconciliation reads it")
     }
 
     func testTrashRefusesLibraryStandardFoldersAndOpenFolders() throws {

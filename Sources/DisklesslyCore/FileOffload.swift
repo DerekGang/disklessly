@@ -291,8 +291,11 @@ public enum OffloadedFileRegistry {
             live.append(record)
         }
 
-        if !moves.isEmpty {
+        let liveIDs = Set(live.map(\.id))
+        let missingIDs = Set(records.map(\.id)).subtracting(liveIDs)
+        if !moves.isEmpty || !missingIDs.isEmpty {
             try? update(stateDir: stateDir) { records in
+                records.removeAll { missingIDs.contains($0.id) }
                 for index in records.indices {
                     if let moved = moves[records[index].id] { records[index].placeholderPath = moved }
                 }
