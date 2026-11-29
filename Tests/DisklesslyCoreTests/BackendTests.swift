@@ -157,14 +157,16 @@ final class BackendTests: XCTestCase {
 
         script.steps = [
             ("PUT", HTTPResponse(status: 201)),
+            ("GET", HTTPResponse(status: 200, body: bytes)),
             ("MOVE", HTTPResponse(status: 204)),
             ("GET", HTTPResponse(status: 200, body: bytes)),
         ]
         try backend.put("images/a.dmg", data: bytes)
         XCTAssertEqual(script.calls[1].method, "PUT")
         XCTAssertTrue(script.calls[1].url.contains("/.a.dmg.tmp-"))
-        XCTAssertEqual(script.calls[2].headers["Overwrite"], "T")
-        XCTAssertFalse(script.calls[2].headers.values.contains { $0.contains(secret) })
+        XCTAssertEqual(script.calls[2].url, script.calls[1].url)
+        XCTAssertEqual(script.calls[3].headers["Overwrite"], "T")
+        XCTAssertFalse(script.calls[3].headers.values.contains { $0.contains(secret) })
 
         script.steps = [("GET", HTTPResponse(status: 206, body: Data("xyz".utf8)))]
         let resumed = try backend.getResumable("images/a.dmg", offset: 23)
@@ -191,22 +193,25 @@ final class BackendTests: XCTestCase {
 
         script.steps = [
             ("PUT", HTTPResponse(status: 201)),
+            ("GET", HTTPResponse(status: 200, body: old)),
             ("MOVE", HTTPResponse(status: 204)),
             ("GET", HTTPResponse(status: 200, body: old)),
             ("PUT", HTTPResponse(status: 201)),
+            ("GET", HTTPResponse(status: 200, body: new)),
             ("MOVE", HTTPResponse(status: 204)),
             ("GET", HTTPResponse(status: 200, body: new)),
             ("GET", HTTPResponse(status: 200, body: new)),
         ]
         try backend.put("catalog/manifest.json", data: old)
         try backend.put("catalog/manifest.json", data: new)
-        XCTAssertEqual(script.calls[1].headers["Overwrite"], "T")
-        XCTAssertEqual(script.calls[4].headers["Overwrite"], "T")
+        XCTAssertEqual(script.calls[2].headers["Overwrite"], "T")
+        XCTAssertEqual(script.calls[6].headers["Overwrite"], "T")
         XCTAssertEqual(try backend.get("catalog/manifest.json", range: nil), new)
 
         let beforeExclusive = script.calls.count
         script.steps = [
             ("PUT", HTTPResponse(status: 201)),
+            ("GET", HTTPResponse(status: 200, body: Data("third".utf8))),
             ("MOVE", HTTPResponse(status: 412)),
             ("DELETE", HTTPResponse(status: 204)),
         ]
@@ -214,8 +219,38 @@ final class BackendTests: XCTestCase {
             XCTAssertEqual(error as? WriteOnceConflict, WriteOnceConflict(path: "catalog/manifest.json"))
         }
         let exclusiveCalls = Array(script.calls.dropFirst(beforeExclusive))
-        XCTAssertEqual(exclusiveCalls.map(\.method), ["PUT", "MOVE", "DELETE"])
-        XCTAssertEqual(exclusiveCalls[1].headers["Overwrite"], "F")
+        XCTAssertEqual(exclusiveCalls.map(\.method), ["PUT", "GET", "MOVE", "DELETE"])
+        XCTAssertEqual(exclusiveCalls[2].headers["Overwrite"], "F")
+    }
+
+    func testWebDAVPutVerifiesBeforeDestroyingTheExistingObject() throws {
+        let script = ScriptedHTTP()
+        let backend = WebDAVBackend(baseURL: URL(string: "http://127.0.0.1:9/dav/")!, user: nil, password: nil, transport: script)
+        let expected = Data("expected".utf8)
+
+        script.steps = [
+            ("PUT", HTTPResponse(status: 201)),
+            ("GET", HTTPResponse(status: 200, body: Data("corrupt upload".utf8))),
+            ("DELETE", HTTPResponse(status: 204)),
+        ]
+        XCTAssertThrowsError(try backend.put("catalog/manifest.json", data: expected)) { error in
+            XCTAssertEqual((error as? DisklesslyError)?.exitCode, 5)
+        }
+        XCTAssertEqual(script.calls.map(\.method), ["PUT", "GET", "DELETE"])
+        XCTAssertFalse(script.calls.contains { $0.method == "MOVE" })
+
+        script.calls.removeAll()
+        script.steps = [
+            ("PUT", HTTPResponse(status: 201)),
+            ("GET", HTTPResponse(status: 200, body: expected)),
+            ("MOVE", HTTPResponse(status: 204)),
+            ("GET", HTTPResponse(status: 200, body: Data("corrupt final".utf8))),
+        ]
+        XCTAssertThrowsError(try backend.put("catalog/manifest.json", data: expected)) { error in
+            XCTAssertEqual((error as? DisklesslyError)?.exitCode, 5)
+        }
+        XCTAssertEqual(script.calls.map(\.method), ["PUT", "GET", "MOVE", "GET"])
+        XCTAssertFalse(script.calls.contains { $0.method == "DELETE" })
     }
 
     func testWebDAVRestartRangeClampsUInt64Bounds() throws {

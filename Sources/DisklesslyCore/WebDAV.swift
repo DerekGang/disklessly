@@ -295,18 +295,24 @@ public struct WebDAVBackend: StorageBackend {
         let tempURL = finalURL.deletingLastPathComponent().appendingPathComponent(".\(fileName).tmp-\(UUID().uuidString)")
         var headers = ["Content-Type": "application/octet-stream"]
         headers["Content-Length"] = String(try ChunkedIO.byteCount(file))
+        let expected = try SHA256Digest.hexFile(file)
+        var moved = false
+        defer {
+            if !moved { _ = try? call(method: "DELETE", url: tempURL, headers: [:], body: nil) }
+        }
         let created = try callUpload(method: "PUT", url: tempURL, headers: headers, file: file)
         try expect(created, ok: [200, 201, 204])
+        try verify(url: tempURL, expected: expected, cleanupOnMismatch: true)
         let exclusive = WriteOnceScope.exclusive
-        let moved = try call(method: "MOVE", url: tempURL, headers: ["Destination": finalURL.absoluteString, "Overwrite": exclusive ? "F" : "T"], body: nil)
-        if ![201, 204, 200].contains(moved.status) {
-            _ = try? call(method: "DELETE", url: tempURL, headers: [:], body: nil)
-            if exclusive && moved.status == 412 {
+        let response = try call(method: "MOVE", url: tempURL, headers: ["Destination": finalURL.absoluteString, "Overwrite": exclusive ? "F" : "T"], body: nil)
+        if ![201, 204, 200].contains(response.status) {
+            if exclusive && response.status == 412 {
                 throw WriteOnceConflict(path: path)
             }
-            throw DisklesslyError.backend("webdav MOVE failed (HTTP \(moved.status))")
+            throw DisklesslyError.backend("webdav MOVE failed (HTTP \(response.status))")
         }
-        try verify(path, expected: SHA256Digest.hexFile(file))
+        moved = true
+        try verify(url: finalURL, expected: expected, cleanupOnMismatch: false)
     }
 
     public func download(_ path: String, to destination: URL, offset: UInt64) throws -> ResumableFile {
@@ -412,12 +418,13 @@ public struct WebDAVBackend: StorageBackend {
         }
     }
 
-    private func verify(_ path: String, expected: String) throws {
+    private func verify(url: URL, expected: String, cleanupOnMismatch: Bool) throws {
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("disklessly-verify-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: staging) }
-        _ = try download(path, to: staging, offset: 0)
+        let response = try callDownload(method: "GET", url: url, headers: [:], to: staging)
+        try expect(response, ok: [200])
         guard try SHA256Digest.hexFile(staging) == expected else {
-            try? delete(path)
+            if cleanupOnMismatch { _ = try? call(method: "DELETE", url: url, headers: [:], body: nil) }
             throw DisklesslyError.integrity("webdav upload hash does not match the bytes that were sent")
         }
     }
