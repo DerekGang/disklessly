@@ -111,6 +111,7 @@ final class RecommendTests: XCTestCase {
         XCTAssertEqual(try RecommendArguments.parseSize("0.1GiB"), 107_374_182)
         XCTAssertEqual(try RecommendArguments.parseSize("1.0000000000000000001GiB"), 1_073_741_824)
         XCTAssertEqual(try RecommendArguments.parseSize("1.00000000000000000001GiB"), 1_073_741_824)
+        XCTAssertEqual(try RecommendArguments.parseSize("0.00000095367431640625GiB"), 1_024)
         XCTAssertEqual(try RecommendArguments.parseSize("2048"), 2048)
         XCTAssertEqual(try RecommendArguments.parseSize("9007199254740991"), 9_007_199_254_740_991)
         XCTAssertEqual(try RecommendArguments.parseSize("9007199254740992"), 9_007_199_254_740_992)

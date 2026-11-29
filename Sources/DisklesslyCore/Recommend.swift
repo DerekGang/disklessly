@@ -608,29 +608,37 @@ public struct RecommendArguments: Equatable {
         }
         var fractionText = parts[1]
         while fractionText.last == "0" { fractionText.removeLast() }
-        let fraction: UInt64
-        var denominator: UInt64
-        if fractionText.isEmpty {
-            fraction = 0
-            denominator = 1
-        } else {
-            let fractionDigits = fractionText.count > 19 ? fractionText.prefix(19) : fractionText
-            guard let parsed = UInt64(fractionDigits) else {
-                throw DisklesslyError.usage("invalid size: \(raw)")
-            }
-            fraction = parsed
-            denominator = 1
-            for _ in fractionDigits {
-                let (next, overflow) = denominator.multipliedReportingOverflow(by: 10)
-                guard !overflow else { throw DisklesslyError.usage("invalid size: \(raw)") }
-                denominator = next
-            }
-        }
         let (wholeBytes, wholeOverflow) = whole.multipliedReportingOverflow(by: scale)
         guard !wholeOverflow else { throw DisklesslyError.usage("invalid size: \(raw)") }
-        let (high, low) = fraction.multipliedFullWidth(by: scale)
-        guard high < denominator else { throw DisklesslyError.usage("invalid size: \(raw)") }
-        let scaledFraction = denominator.dividingFullWidth((high: high, low: low)).quotient
+        var scaledFraction: UInt64 = 0
+        if !fractionText.isEmpty {
+            // Compute floor(fraction * scale) without first narrowing the decimal
+            // fraction to 19 digits. Product digits are stored right-aligned so the
+            // integer part occupies the first ten digits; scale is at most 1e9.
+            var product = [UInt8](repeating: 0, count: fractionText.count + 10)
+            var carry: UInt64 = 0
+            var index = product.count - 1
+            for character in fractionText.reversed() {
+                guard let ascii = character.asciiValue, ascii >= 48, ascii <= 57 else {
+                    throw DisklesslyError.usage("invalid size: \(raw)")
+                }
+                let value = UInt64(ascii - 48) * scale + carry
+                product[index] = UInt8(value % 10)
+                carry = value / 10
+                index -= 1
+            }
+            while carry > 0 {
+                guard index >= 0 else {
+                    throw DisklesslyError.usage("invalid size: \(raw)")
+                }
+                product[index] = UInt8(carry % 10)
+                carry /= 10
+                index -= 1
+            }
+            for digit in product.prefix(10) {
+                scaledFraction = scaledFraction * 10 + UInt64(digit)
+            }
+        }
         let (bytes, overflow) = wholeBytes.addingReportingOverflow(scaledFraction)
         guard !overflow else { throw DisklesslyError.usage("invalid size: \(raw)") }
         return bytes
