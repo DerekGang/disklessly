@@ -70,10 +70,9 @@ public struct MountLease {
         return MountLease(lock: lock)
     }
 
-    /// Polls for up to `waitSeconds`. Owners use this: a reaper's check is short,
-    /// and a launch handing off to its watcher returns at once. Nil after the
-    /// wait means an older owner still holds it; that owner's lease then keeps
-    /// covering the mount, so the caller carries on without one.
+    /// Polls for up to `waitSeconds`. Nil means another owner still holds it.
+    /// A caller that needs to keep the image alive must stop; only a caller
+    /// whose operation is already covered by the older owner may carry on.
     public static func acquire(stateDir: String, name: String, waitSeconds: TimeInterval = 3) -> MountLease? {
         let deadline = Date().addingTimeInterval(waitSeconds)
         while true {

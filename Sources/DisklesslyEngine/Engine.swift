@@ -1093,8 +1093,10 @@ public struct DisklesslyEngine {
 
     public func prefetch(_ manifest: ImageManifest) throws -> URL {
         try restore.withLock(manifest.bundleId) {
-            var lease = MountLease.tryAcquire(stateDir: config.stateDir, name: manifest.imageId)
-            defer { lease?.release() }
+            guard var lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5) else {
+                throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
+            }
+            defer { lease.release() }
             return try prefetchLocked(manifest)
         }
     }
@@ -1171,9 +1173,11 @@ public struct DisklesslyEngine {
             try restore.withLock(manifest.bundleId) { try appDataBeforeLaunch(manifest) }
             // Restore launch attaches the prefetched image after its own app lock,
             // so keep the cache image leased across both steps.
-            var lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5)
-            defer { lease?.release() }
-            _ = try prefetch(manifest)
+            guard var lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5) else {
+                throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
+            }
+            defer { lease.release() }
+            _ = try prefetchLocked(manifest)
             try restore.launch(manifest, documents: documents, urls: urls, arguments: arguments, wait: wait)
             _ = try enforceCacheQuota(justUsed: manifest.imageId)
             if wait { appDataAfterQuit(appId: manifest.bundleId, since: since) }
@@ -1202,6 +1206,9 @@ public struct DisklesslyEngine {
             // in the window before the app process shows up in the usage probe. It
             // also keeps quota and explicit evict away from the prefetched image.
             lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5)
+            guard lease != nil else {
+                throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
+            }
             let image = try prefetchLocked(manifest)
             let recorded = state.load().apps[manifest.bundleId]?.mountPoint
             let info = ProcessRunner.capture("/usr/bin/hdiutil", ["info", "-plist"])

@@ -189,6 +189,18 @@ final class LifecycleTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
+    func testPrefetchRefusesWhileTheImageLeaseIsHeld() throws {
+        let engine = try makeEngine()
+        let m = manifest("leased-prefetch")
+        _ = try cache(engine, "leased-prefetch")
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        XCTAssertThrowsError(try engine.prefetch(m)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("is in use"))
+        }
+        lease.release()
+        _ = try engine.prefetch(m)
+    }
+
     func testQuotaEvictionNeverTouchesPinned() throws {
         var engine = try makeEngine()
         engine.config.quotaBytes = 1
