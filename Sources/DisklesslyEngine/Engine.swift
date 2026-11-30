@@ -302,9 +302,11 @@ public struct DisklesslyEngine {
     public var homeDirectory: String { homeOverride ?? ProcessInfo.processInfo.environment["DISKLESSLY_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory() }
     /// Replaces `SHA256Digest.hexFile` for prefetch. Nil hashes the file.
     public var hasherOverride: ((URL) throws -> String)?
-    /// Replaces the disk-image tool and process probe for `detach` and the
-    /// orphan mount reaper. Nil uses `MountOps.live`.
+    /// Replaces disk-image and process facts for mount lifecycle operations.
+    /// Nil uses `MountOps.live`.
     public var mountOpsOverride: MountOps? = nil
+    /// Replaces the Launch Services command in mount-mode launch tests.
+    var mountOpenOverride: ((String, [String]) throws -> Void)? = nil
     /// Tests: replaces `evictUbiquitousItem` for iCloud objects a repo copy read.
     public var placeholderEvictOverride: ((URL) -> Void)? = nil
     /// Tests: whether an offloaded app runs, for `caches`. Nil asks the state file and `ps`.
@@ -1195,6 +1197,8 @@ public struct DisklesslyEngine {
         let mount = rawMount.resolvingSymlinksInPath().standardizedFileURL
         let app = mount.appendingPathComponent(manifest.image.appPathInVolume)
         let state = StateStore(config.stateDir)
+        let mountOps = mountOpsOverride ?? .live
+        let openApp = mountOpenOverride ?? run
         var handOff = false
         // Held from attach until supervision ends so the reaper never takes a live mount.
         var lease: MountLease?
@@ -1202,33 +1206,34 @@ public struct DisklesslyEngine {
         try restore.withLock(manifest.bundleId) {
             // The app's data comes back first; if it cannot, the app is not opened at all.
             try appDataBeforeLaunch(manifest)
-            // Taken before the reuse check too: an existing mount must not be reaped
-            // in the window before the app process shows up in the usage probe. It
-            // also keeps quota and explicit evict away from the prefetched image.
+            // Try to take ownership before looking for an existing mount. Any
+            // detach of the recorded mount must also take this app lock, so a
+            // second launch can forward to it while its supervisor owns the lease.
             lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5)
+            let record = state.load().apps[manifest.bundleId]
+            let mountPath = MountReaper.canonical(mount.path)
+            if record?.imageId == manifest.imageId, let recorded = record?.mountPoint,
+               MountReaper.canonical(recorded) == mountPath, mountOps.isMounted(recorded),
+               mountOps.listMounted().contains(where: { MountReaper.canonical($0) == mountPath }) {
+                let busy = mountOps.usage(recorded) == .busy
+                let built = OpenInvocation.arguments(app: app.path, documents: documents, urls: urls, arguments: arguments, alreadyRunning: busy)
+                for warning in built.warnings { FileHandle.standardError.write(Data("disklessly: \(warning)\n".utf8)) }
+                try openApp(built.argv[0], Array(built.argv.dropFirst()))
+                handOff = lease == nil || busy
+                return
+            }
             guard lease != nil else {
                 throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
             }
             let image = try prefetchLocked(manifest)
-            let recorded = state.load().apps[manifest.bundleId]?.mountPoint
-            let info = ProcessRunner.capture("/usr/bin/hdiutil", ["info", "-plist"])
-            let listed = recorded.map { DiskImageTool.plistListsMountPoint(Data(info.utf8), $0) } ?? false
-            if listed, let recorded, FileManager.default.fileExists(atPath: recorded) {
-                let busy = ProcessProbe.usage(roots: [recorded]) == .busy
-                let built = OpenInvocation.arguments(app: app.path, documents: documents, urls: urls, arguments: arguments, alreadyRunning: busy)
-                for warning in built.warnings { FileHandle.standardError.write(Data("disklessly: \(warning)\n".utf8)) }
-                try run(built.argv[0], Array(built.argv.dropFirst()))
-                if busy { handOff = true }
-                return
-            }
             try LiveDiskImage.attach(image: image, mountPoint: mount)
             try state.setAppState(bundleId:manifest.bundleId,imageId:manifest.imageId,state:"running",mountPoint:mount.path)
             let built = OpenInvocation.arguments(app: app.path, documents: documents, urls: urls, arguments: arguments, alreadyRunning: false)
-            try run(built.argv[0], Array(built.argv.dropFirst()))
+            try openApp(built.argv[0], Array(built.argv.dropFirst()))
         }
         // Opportunistic, and only once the user's app is open: images a crashed
         // watcher left attached. Fast scan; a recently failed detach is not retried.
-        // This process still holds the lease, so its own mount stays excluded.
+        // Exclude the app just opened, including a mount owned by its supervisor.
         for line in reapOrphanMounts(deep: false, excluding: [manifest.imageId], retryAfter: 600).actionLines {
             FileHandle.standardError.write(Data("disklessly: \(line)\n".utf8))
         }

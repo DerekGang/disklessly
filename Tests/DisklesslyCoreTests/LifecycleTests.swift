@@ -201,6 +201,50 @@ final class LifecycleTests: XCTestCase {
         _ = try engine.prefetch(m)
     }
 
+    #if os(macOS)
+    func testLaunchReusesTheSupervisedMountWithAHeldLease() throws {
+        var engine = try makeEngine()
+        let m = manifest("leased-launch")
+        let mounted = try mount(m.imageId)
+        let state = StateStore(engine.config.stateDir)
+        try state.setAppState(bundleId: m.bundleId, imageId: m.imageId, state: "running", mountPoint: mounted)
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+
+        let doc = root.appendingPathComponent("document.txt").path
+        let url = "https://example.com/document"
+        let arguments = ["--restore-window"]
+        var calls: [[String]] = []
+        engine.mountOpenOverride = { path, args in calls.append([path] + args) }
+        for busy in [true, false] {
+            if busy { fake.busy.insert(mounted) } else { fake.busy.remove(mounted) }
+            try engine.launch(m, documents: [doc], urls: [url], arguments: arguments, wait: true)
+            let app = URL(fileURLWithPath: mounted).resolvingSymlinksInPath().appendingPathComponent(m.image.appPathInVolume).path
+            let expected = OpenInvocation.arguments(app: app, documents: [doc], urls: [url], arguments: arguments, alreadyRunning: busy)
+            XCTAssertEqual(calls.last, expected.argv)
+        }
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(fake.detachCalls.isEmpty)
+        XCTAssertNil(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: CachePaths(cacheDir: engine.config.cacheDir, mountRoot: mountRoot.path).image(m.imageId).path))
+    }
+
+    func testLaunchCannotAttachWithAHeldLeaseAndNoLiveMount() throws {
+        var engine = try makeEngine()
+        let m = manifest("held-before-attach")
+        let mounted = try mount(m.imageId)
+        try StateStore(engine.config.stateDir).setAppState(bundleId: m.bundleId, imageId: m.imageId, state: "running", mountPoint: mounted)
+        fake.mounted.remove(mounted)
+        fake.listed = [mounted]
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+        engine.mountOpenOverride = { _, _ in XCTFail("Must not open a leftover mount folder") }
+        XCTAssertThrowsError(try engine.launch(m)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("is in use"))
+        }
+    }
+    #endif
+
     func testQuotaEvictionNeverTouchesPinned() throws {
         var engine = try makeEngine()
         engine.config.quotaBytes = 1
