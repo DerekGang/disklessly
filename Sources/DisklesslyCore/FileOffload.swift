@@ -241,8 +241,16 @@ public struct OffloadedFileRecord: Codable, Equatable {
     public var size: UInt64
     public var object: String
     public var createdAt: Date
-    public init(id: String, placeholderPath: String, name: String, kind: FilePlaceholder.Kind, size: UInt64, object: String, createdAt: Date) {
+    /// When bounded discovery could not prove either where a moved placeholder went
+    /// or that it was deleted, do not repeat the same home scan on every status call.
+    public var discoveryDeferredUntil: Date?
+    /// True when the deferred attempt stopped on an incomplete scan. A later link-count
+    /// transition can still force a fresh attempt when the previous scan was complete.
+    public var discoveryIncomplete: Bool?
+    public init(id: String, placeholderPath: String, name: String, kind: FilePlaceholder.Kind, size: UInt64, object: String, createdAt: Date, discoveryDeferredUntil: Date? = nil, discoveryIncomplete: Bool? = nil) {
         self.id = id; self.placeholderPath = placeholderPath; self.name = name; self.kind = kind; self.size = size; self.object = object; self.createdAt = createdAt
+        self.discoveryDeferredUntil = discoveryDeferredUntil
+        self.discoveryIncomplete = discoveryIncomplete
     }
 }
 
@@ -250,6 +258,15 @@ public enum OffloadedFileRegistry {
     public static func url(stateDir: String) -> URL {
         URL(fileURLWithPath: stateDir).appendingPathComponent("files/offloaded.json")
     }
+
+    /// A private hard link to the placeholder inode. It is not another user-visible
+    /// copy: the link count tells us whether the visible placeholder still has a
+    /// directory entry, even after it was moved outside the bounded discovery roots.
+    static func ledgerURL(stateDir: String, id: String) -> URL {
+        URL(fileURLWithPath: stateDir).appendingPathComponent("files/links").appendingPathComponent("\(id).\(FilePlaceholder.fileExtension)")
+    }
+
+    private static let discoveryRetryDelay: TimeInterval = 5 * 60
 
     public static func load(stateDir: String) -> [OffloadedFileRecord] {
         let decoder = JSONDecoder()
@@ -260,8 +277,12 @@ public enum OffloadedFileRegistry {
     }
 
     /// Records whose placeholder is still on disk. A placeholder's stable id is its
-    /// identity, so a renamed or moved placeholder keeps its record live when discovery
-    /// finds it under one of the managed home roots. A deleted placeholder no longer counts.
+    /// identity. The private hard link in `files/links` is an additional cheap proof:
+    /// moving a placeholder to any same-volume home directory leaves its link count at
+    /// two, while deleting the visible name leaves only the private link. A moved
+    /// placeholder therefore keeps its record even when it is outside the bounded
+    /// discovery roots. Discovery is still used to learn the new path; when it cannot
+    /// prove an answer, the record is kept and the next attempt is deferred.
     ///
     /// `roots` are home roots, not arbitrary filesystem roots. Discovery is deliberately
     /// bounded to the standard home folders and the top-level roots of known records;
@@ -270,10 +291,36 @@ public enum OffloadedFileRegistry {
         let records = load(stateDir: stateDir)
         guard !records.isEmpty else { return [] }
 
+        let now = Date()
         let inspections = records.map { inspectPlaceholder($0.placeholderPath, id: $0.id) }
-        let needsDiscovery = inspections.contains {
-            if case .absent = $0 { return true }
-            return false
+        let ledgers = records.indices.map { index -> LedgerInspection in
+            guard case .absent = inspections[index] else { return .unused }
+            return inspectLedger(stateDir: stateDir, id: records[index].id)
+        }
+        var needsDiscovery = false
+        for index in records.indices {
+            switch inspections[index] {
+            case .live(let path):
+                _ = ensureLedgerLink(stateDir: stateDir, id: records[index].id, placeholderPath: path, verifySource: false)
+            case .unavailable:
+                break
+            case .absent:
+                switch ledgers[index] {
+                case .linked(let linkCount):
+                    let deferred = records[index].discoveryDeferredUntil.map { $0 > now } ?? false
+                    let incomplete = records[index].discoveryIncomplete == true
+                    if !deferred || (linkCount == 1 && !incomplete) { needsDiscovery = true }
+                case .absent:
+                    let deferred = records[index].discoveryDeferredUntil.map { $0 > now } ?? false
+                    let incomplete = records[index].discoveryIncomplete == true
+                    if !deferred || !incomplete { needsDiscovery = true }
+                case .unavailable:
+                    let deferred = records[index].discoveryDeferredUntil.map { $0 > now } ?? false
+                    if !deferred { needsDiscovery = true }
+                case .unused:
+                    needsDiscovery = true
+                }
+            }
         }
         if !needsDiscovery {
             return records
@@ -283,6 +330,8 @@ public enum OffloadedFileRegistry {
         let candidates = placeholderPathsByID(roots: search.roots)
         let complete = search.complete && candidates.complete
         var moves: [String: String] = [:]
+        var deferred: [String: Date] = [:]
+        var incomplete: [String: Bool] = [:]
         var missingIDs = Set<String>()
         var seenIDs = Set<String>()
         var live: [OffloadedFileRecord] = []
@@ -291,6 +340,8 @@ public enum OffloadedFileRegistry {
             switch inspections[index] {
             case .live(let path):
                 record.placeholderPath = path
+                record.discoveryDeferredUntil = nil
+                record.discoveryIncomplete = nil
                 live.append(record)
             case .unavailable:
                 // A permission, read or malformed-placeholder error is not proof of
@@ -298,25 +349,83 @@ public enum OffloadedFileRegistry {
                 live.append(record)
             case .absent:
                 guard let moved = candidates.pathsByID[record.id]?.sorted().first(where: { $0 != record.placeholderPath }) else {
-                    if complete, isCovered(record.placeholderPath, by: search.roots) {
-                        missingIDs.insert(record.id)
+                    switch ledgers[index] {
+                    case .linked(let linkCount) where linkCount > 1:
+                        // The visible name is on the same volume but outside the
+                        // bounded roots. The hard link proves it still exists.
+                        record.discoveryDeferredUntil = now.addingTimeInterval(discoveryRetryDelay)
+                        record.discoveryIncomplete = false
+                        deferred[record.id] = record.discoveryDeferredUntil
+                        incomplete[record.id] = false
+                        live.append(record)
+                    case .linked:
+                        if complete, isCovered(record.placeholderPath, by: search.roots) {
+                            missingIDs.insert(record.id)
+                        } else {
+                            record.discoveryDeferredUntil = now.addingTimeInterval(discoveryRetryDelay)
+                            record.discoveryIncomplete = !complete || !isCovered(record.placeholderPath, by: search.roots)
+                            deferred[record.id] = record.discoveryDeferredUntil
+                            incomplete[record.id] = !complete || !isCovered(record.placeholderPath, by: search.roots)
+                            live.append(record)
+                        }
+                    case .absent:
+                        // A legacy record created before link fences existed has no
+                        // cheap proof of deletion. Only a complete, covered scan may
+                        // prune it.
+                        if complete, isCovered(record.placeholderPath, by: search.roots) {
+                            missingIDs.insert(record.id)
+                        } else {
+                            record.discoveryDeferredUntil = now.addingTimeInterval(discoveryRetryDelay)
+                            record.discoveryIncomplete = true
+                            deferred[record.id] = record.discoveryDeferredUntil
+                            incomplete[record.id] = true
+                            live.append(record)
+                        }
+                    case .unavailable:
+                        // A read error is not a deletion. Retry later.
+                        record.discoveryDeferredUntil = now.addingTimeInterval(discoveryRetryDelay)
+                        record.discoveryIncomplete = true
+                        deferred[record.id] = record.discoveryDeferredUntil
+                        incomplete[record.id] = true
+                        live.append(record)
+                    case .unused:
+                        // This branch is only reachable when inspectPlaceholder
+                        // said absent, so ledger inspection should have run.
+                        record.discoveryDeferredUntil = now.addingTimeInterval(discoveryRetryDelay)
+                        record.discoveryIncomplete = true
+                        deferred[record.id] = record.discoveryDeferredUntil
+                        incomplete[record.id] = true
+                        live.append(record)
                     }
                     continue
                 }
                 record.placeholderPath = moved
+                record.discoveryDeferredUntil = nil
+                record.discoveryIncomplete = nil
                 moves[record.id] = moved
+                _ = ensureLedgerLink(stateDir: stateDir, id: record.id, placeholderPath: moved, verifySource: false)
                 live.append(record)
             }
         }
 
         let liveIDs = Set(live.map(\.id))
         let staleIDs = missingIDs.subtracting(liveIDs)
-        if !moves.isEmpty || !staleIDs.isEmpty {
-            try? update(stateDir: stateDir) { records in
+        if !moves.isEmpty || !staleIDs.isEmpty || !deferred.isEmpty {
+            let wrote = (try? update(stateDir: stateDir) { records in
                 records.removeAll { staleIDs.contains($0.id) }
                 for index in records.indices {
-                    if let moved = moves[records[index].id] { records[index].placeholderPath = moved }
+                    if let moved = moves[records[index].id] {
+                        records[index].placeholderPath = moved
+                        records[index].discoveryDeferredUntil = nil
+                        records[index].discoveryIncomplete = nil
+                    } else if let until = deferred[records[index].id] {
+                        records[index].discoveryDeferredUntil = until
+                        records[index].discoveryIncomplete = incomplete[records[index].id]
+                    }
                 }
+            }) != nil
+            if wrote {
+                for id in staleIDs { removeLedgerLink(stateDir: stateDir, id: id) }
             }
         }
         return live
@@ -342,6 +451,77 @@ public enum OffloadedFileRegistry {
         } catch {
             return .unavailable
         }
+    }
+
+    private enum LedgerInspection {
+        case linked(UInt64)
+        case absent
+        case unavailable
+        case unused
+    }
+
+    private static func inspectLedger(stateDir: String, id: String) -> LedgerInspection {
+        guard FileOffloadPolicy.isPlainName(id) else { return .unavailable }
+        let path = ledgerURL(stateDir: stateDir, id: id).path
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return .absent }
+            return .unavailable
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { return .unavailable }
+        do {
+            let placeholder = try FilePlaceholder.read(URL(fileURLWithPath: path))
+            guard placeholder.id == id else { return .unavailable }
+            return .linked(UInt64(info.st_nlink))
+        } catch {
+            return .unavailable
+        }
+    }
+
+    @discardableResult
+    private static func ensureLedgerLink(stateDir: String, id: String, placeholderPath: String, verifySource: Bool = true) -> Bool {
+        guard FileOffloadPolicy.isPlainName(id) else { return false }
+        let source = URL(fileURLWithPath: placeholderPath).standardizedFileURL
+        let ledger = ledgerURL(stateDir: stateDir, id: id)
+
+        var sourceInfo = stat()
+        guard lstat(source.path, &sourceInfo) == 0, sourceInfo.st_mode & S_IFMT == S_IFREG else { return false }
+        if verifySource {
+            do {
+                let placeholder = try FilePlaceholder.read(source)
+                guard placeholder.id == id else { return false }
+            } catch {
+                return false
+            }
+        }
+
+        var ledgerInfo = stat()
+        if lstat(ledger.path, &ledgerInfo) == 0 {
+            guard ledgerInfo.st_mode & S_IFMT == S_IFREG,
+                  ledgerInfo.st_dev == sourceInfo.st_dev,
+                  ledgerInfo.st_ino == sourceInfo.st_ino else { return false }
+            return true
+        }
+        guard errno == ENOENT || errno == ENOTDIR else { return false }
+
+        do {
+            try FileManager.default.createDirectory(at: ledger.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch {
+            return false
+        }
+        if link(source.path, ledger.path) == 0 { return true }
+        if errno == EEXIST, lstat(ledger.path, &ledgerInfo) == 0,
+           ledgerInfo.st_mode & S_IFMT == S_IFREG,
+           ledgerInfo.st_dev == sourceInfo.st_dev,
+           ledgerInfo.st_ino == sourceInfo.st_ino {
+            return true
+        }
+        return false
+    }
+
+    public static func removeLedgerLink(stateDir: String, id: String) {
+        guard FileOffloadPolicy.isPlainName(id) else { return }
+        _ = unlink(ledgerURL(stateDir: stateDir, id: id).path)
     }
 
     struct DiscoveryRoots {
@@ -486,5 +666,8 @@ public enum OffloadedFileRegistry {
         let target = url(stateDir: stateDir)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try encoder.encode(records).write(to: target, options: .atomic)
+        for record in records {
+            _ = ensureLedgerLink(stateDir: stateDir, id: record.id, placeholderPath: record.placeholderPath)
+        }
     }
 }

@@ -590,6 +590,7 @@ extension DisklesslyEngine {
             try OffloadedFileRegistry.update(stateDir: config.stateDir) { records in
                 records.removeAll { $0.id == id }
             }
+            OffloadedFileRegistry.removeLedgerLink(stateDir: config.stateDir, id: id)
             return []
         } catch {
             return ["restored, but the local list of offloaded files could not be updated: \(error.localizedDescription)"]
