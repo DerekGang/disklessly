@@ -36,7 +36,9 @@ Supported API: **OpenList 3 and AList 3** (`/api/auth/login`, `/api/fs/list`, `/
 disklessly backend add openlist --url http://nas.local:5244 --root /Disklessly --user alice --id ol --password-stdin
 ```
 
-The password is stored in the Keychain. A successful login stores the token there as well (`openlist-token:…`). A 401 logs in again. `fs/get` returns `raw_url`; the download uses the same ranged GET and sha256 check as WebDAV. The raw URL does not receive the API token. `fs/put` uploads with `File-Path` and `As-Task: false`, requires HTTP 200 plus JSON code 200, then re-reads the object and checks the hash. OpenList has no atomic create-only primitive, so write-once uploads fail closed: an existing object is `WriteOnceConflict`, and an absent object is refused before upload rather than racing another writer.
+The password is stored in the Keychain. A successful login stores the token there as well (`openlist-token:…`). A 401 logs in again. `fs/get` returns `raw_url`; the download uses the same ranged GET and sha256 check as WebDAV. The raw URL does not receive the API token. `fs/put` uploads with `File-Path` and `As-Task: false`, requires HTTP 200 plus JSON code 200, then re-reads the object and checks the hash.
+
+**OpenList cannot publish new write-once objects.** Packing a new app image and offloading new files, app data, containers, or remote data require a backend that supports atomic create-only writes. OpenList can read these objects and reuse an existing object when its bytes match. Ordinary mutable writes remain supported. A path containing a digest can still name different metadata bytes. For example, two chunk manifests for the same payload can contain different chunk sizes.
 
 ### One-click OpenList
 
