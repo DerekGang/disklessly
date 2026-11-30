@@ -1173,23 +1173,26 @@ public struct DisklesslyEngine {
         if manifest.mode == .restore {
             // The app's data comes back first; if it cannot, the app is not opened at all.
             try restore.withLock(manifest.bundleId) { try appDataBeforeLaunch(manifest) }
-            // Restore launch attaches the prefetched image after its own app lock,
-            // so keep the cache image leased across both steps.
-            guard var lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5) else {
-                throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
+            try restore.launch(manifest, documents: documents, urls: urls, arguments: arguments, wait: wait) {
+                // The coordinator calls this under its app lock for a fresh extraction.
+                guard var lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5) else {
+                    throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
+                }
+                do {
+                    _ = try prefetchLocked(manifest)
+                    return lease
+                } catch {
+                    lease.release()
+                    throw error
+                }
             }
-            defer { lease.release() }
-            _ = try prefetchLocked(manifest)
-            try restore.launch(manifest, documents: documents, urls: urls, arguments: arguments, wait: wait)
             _ = try enforceCacheQuota(justUsed: manifest.imageId)
             if wait { appDataAfterQuit(appId: manifest.bundleId, since: since) }
             return
         }
         #if !os(macOS)
-        try restore.withLock(manifest.bundleId) {
-            try appDataBeforeLaunch(manifest)
-            _ = try prefetchLocked(manifest)
-        }
+        try restore.withLock(manifest.bundleId) { try appDataBeforeLaunch(manifest) }
+        _ = try prefetch(manifest)
         throw DisklesslyError.unsupported("launch requires macOS hdiutil and Launch Services")
         #else
         let rawMount = URL(fileURLWithPath: config.mountRoot).appendingPathComponent(manifest.imageId)
