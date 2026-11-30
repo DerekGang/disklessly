@@ -201,6 +201,42 @@ final class LifecycleTests: XCTestCase {
         _ = try engine.prefetch(m)
     }
 
+    func testPinDefersAChangeWhileAnUnownedImageLeaseIsHeld() throws {
+        let engine = try makeEngine()
+        let m = manifest("held-before-pin")
+        _ = try cache(engine, m.imageId)
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+        XCTAssertThrowsError(try engine.setPinned(m, pinned: true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("is in use"))
+        }
+        XCTAssertNil(StateStore(engine.config.stateDir).load().apps[m.bundleId])
+    }
+
+    func testPinReusesAProtectedVerifiedCacheForAnActiveMount() throws {
+        var engine = try makeEngine()
+        var m = manifest("mounted-pin")
+        let file = try cache(engine, m.imageId)
+        m.image.sha256 = try SHA256Digest.hexFile(file)
+        let mountPoint = try mount(m.imageId)
+        let state = StateStore(engine.config.stateDir)
+        let fingerprint = try FileFingerprint.of(url: file)
+        try state.update { local in
+            local.apps[m.bundleId] = AppState(imageId: m.imageId, state: "running", mountPoint: mountPoint)
+            var cacheEntry = CacheEntry()
+            cacheEntry.verified = VerifiedStamp(sha256: m.image.plainSha256, fingerprint: fingerprint)
+            local.cache[m.imageId] = cacheEntry
+        }
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+        engine.hasherOverride = { _ in
+            XCTFail("Pin must reuse the verified mounted cache")
+            throw DisklesslyError.failure("unexpected hash")
+        }
+        try engine.setPinned(m, pinned: true)
+        XCTAssertTrue(state.load().apps[m.bundleId]?.pinned == true)
+    }
+
     #if os(macOS)
     func testLaunchReusesTheSupervisedMountWithAHeldLease() throws {
         var engine = try makeEngine()

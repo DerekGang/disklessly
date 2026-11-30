@@ -778,13 +778,26 @@ public struct DisklesslyEngine {
     }
     public func setPinned(_ manifest: ImageManifest, pinned: Bool) throws {
         try restore.withLock(manifest.bundleId) {
+            var lease: MountLease?
+            if pinned {
+                lease = MountLease.tryAcquire(stateDir: config.stateDir, name: manifest.imageId)
+                if lease == nil {
+                    let paths = CachePaths(cacheDir: config.cacheDir, mountRoot: config.mountRoot)
+                    let usableMountedCache = manifest.mode == .mount
+                        && recordedLiveMount(manifest, mount: paths.mount(manifest.imageId), ops: mountOpsOverride ?? .live) != nil
+                        && hasVerifiedCacheStamp(manifest, at: paths.image(manifest.imageId))
+                    // A running mount's supervisor already protects a verified cache copy.
+                    if !usableMountedCache { lease = try requireCacheImageLease(manifest) }
+                }
+            }
+            defer { lease?.release() }
             try StateStore(config.stateDir).update { state in
                 var item = state.apps[manifest.bundleId] ?? AppState()
                 item.imageId = manifest.imageId
                 item.pinned = pinned
                 state.apps[manifest.bundleId] = item
             }
-            if pinned { _ = try prefetchLocked(manifest) }
+            if lease != nil { _ = try prefetchLocked(manifest) }
         }
     }
     /// True when `path` is a live mount point. Launch leaves an empty folder behind
@@ -1095,26 +1108,27 @@ public struct DisklesslyEngine {
 
     public func prefetch(_ manifest: ImageManifest) throws -> URL {
         try restore.withLock(manifest.bundleId) {
-            guard var lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5) else {
-                throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
-            }
+            var lease = try requireCacheImageLease(manifest)
             defer { lease.release() }
             return try prefetchLocked(manifest)
         }
     }
 
-    /// For callers already holding the app lock, including launch's combined
-    /// prefetch-through-attach critical section.
+    func requireCacheImageLease(_ manifest: ImageManifest) throws -> MountLease {
+        guard let lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5) else {
+            throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
+        }
+        return lease
+    }
+
+    /// For callers already holding the app lock and cache-image lease.
     func prefetchLocked(_ manifest: ImageManifest) throws -> URL {
         let backend = try repo
         let paths = CachePaths(cacheDir: config.cacheDir, mountRoot: config.mountRoot)
         let cache = paths.image(manifest.imageId)
         try FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: cache.path) {
-            let paranoid = ProcessInfo.processInfo.environment["DISKLESSLY_PARANOID_VERIFY"] == "1"
-            if !paranoid, let stamp = StateStore(config.stateDir).load().cache[manifest.imageId]?.verified,
-               stamp.sha256 == manifest.image.plainSha256,
-               let finger = try? FileFingerprint.of(url: cache), finger == stamp.fingerprint {
+            if hasVerifiedCacheStamp(manifest, at: cache) {
                 _ = try enforceCacheQuota(justUsed: manifest.imageId)
                 return cache
             }
@@ -1148,6 +1162,23 @@ public struct DisklesslyEngine {
         return cache
     }
 
+    private func hasVerifiedCacheStamp(_ manifest: ImageManifest, at url: URL) -> Bool {
+        guard ProcessInfo.processInfo.environment["DISKLESSLY_PARANOID_VERIFY"] != "1",
+              let stamp = StateStore(config.stateDir).load().cache[manifest.imageId]?.verified,
+              stamp.sha256 == manifest.image.plainSha256,
+              let fingerprint = try? FileFingerprint.of(url: url) else { return false }
+        return fingerprint == stamp.fingerprint
+    }
+
+    private func recordedLiveMount(_ manifest: ImageManifest, mount: URL, ops: MountOps) -> String? {
+        let record = StateStore(config.stateDir).load().apps[manifest.bundleId]
+        let path = MountReaper.canonical(mount.path)
+        guard record?.imageId == manifest.imageId, let recorded = record?.mountPoint,
+              MountReaper.canonical(recorded) == path, ops.isMounted(recorded),
+              ops.listMounted().contains(where: { MountReaper.canonical($0) == path }) else { return nil }
+        return recorded
+    }
+
     private func hashCached(_ url: URL) throws -> String {
         if let hasherOverride { return try hasherOverride(url) }
         return try SHA256Digest.hexFile(url)
@@ -1175,9 +1206,7 @@ public struct DisklesslyEngine {
             try restore.withLock(manifest.bundleId) { try appDataBeforeLaunch(manifest) }
             try restore.launch(manifest, documents: documents, urls: urls, arguments: arguments, wait: wait) {
                 // The coordinator calls this under its app lock for a fresh extraction.
-                guard var lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5) else {
-                    throw DisklesslyError.backend("image \(manifest.imageId) is in use; retry after the current operation")
-                }
+                var lease = try requireCacheImageLease(manifest)
                 do {
                     _ = try prefetchLocked(manifest)
                     return lease
@@ -1213,11 +1242,7 @@ public struct DisklesslyEngine {
             // detach of the recorded mount must also take this app lock, so a
             // second launch can forward to it while its supervisor owns the lease.
             lease = MountLease.acquire(stateDir: config.stateDir, name: manifest.imageId, waitSeconds: 0.5)
-            let record = state.load().apps[manifest.bundleId]
-            let mountPath = MountReaper.canonical(mount.path)
-            if record?.imageId == manifest.imageId, let recorded = record?.mountPoint,
-               MountReaper.canonical(recorded) == mountPath, mountOps.isMounted(recorded),
-               mountOps.listMounted().contains(where: { MountReaper.canonical($0) == mountPath }) {
+            if let recorded = recordedLiveMount(manifest, mount: mount, ops: mountOps) {
                 let busy = mountOps.usage(recorded) == .busy
                 let built = OpenInvocation.arguments(app: app.path, documents: documents, urls: urls, arguments: arguments, alreadyRunning: busy)
                 for warning in built.warnings { FileHandle.standardError.write(Data("disklessly: \(warning)\n".utf8)) }
