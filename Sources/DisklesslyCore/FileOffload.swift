@@ -660,14 +660,16 @@ public enum OffloadedFileRegistry {
         defer { lock.unlock() }
         var records = load(stateDir: stateDir)
         change(&records)
+        // Establish the fence before committing the row. A crash in between leaves
+        // an unreferenced private link, not a row whose placeholder has no proof.
+        for record in records {
+            _ = ensureLedgerLink(stateDir: stateDir, id: record.id, placeholderPath: record.placeholderPath)
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         let target = url(stateDir: stateDir)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try encoder.encode(records).write(to: target, options: .atomic)
-        for record in records {
-            _ = ensureLedgerLink(stateDir: stateDir, id: record.id, placeholderPath: record.placeholderPath)
-        }
     }
 }
