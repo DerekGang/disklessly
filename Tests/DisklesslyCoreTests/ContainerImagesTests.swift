@@ -297,16 +297,77 @@ final class ContainerImagesTests: XCTestCase {
         let cli = try dockerCLI()
         let engine = try makeEngine(
             cli,
-            executables: ["/usr/bin/docker"],
+            executables: [home.appendingPathComponent("bin/docker").path],
             environment: ["XDG_RUNTIME_DIR": runtime.path, "XDG_DATA_HOME": home.appendingPathComponent("data").path],
             platform: .linux)
 
         let report = engine.containerReport(now: now)
         XCTAssertEqual(report.engines.map(\.kind), [.dockerRootless])
         XCTAssertEqual(report.engines[0].socket, runtime.appendingPathComponent("docker.sock").path)
+        XCTAssertEqual(report.engines[0].cli, home.appendingPathComponent("bin/docker").path)
         XCTAssertGreaterThan(report.engines[0].dataBytes ?? 0, 0)
         XCTAssertTrue(cli.called(["-H", "unix://" + runtime.appendingPathComponent("docker.sock").path, "version"]))
         XCTAssertTrue(report.triedSockets.contains("/run/podman/podman.sock"))
+    }
+
+    func testLinuxPodmanSocketAliasIsReportedOnceAndRecognizesSavedImages() throws {
+        let runtime = home.appendingPathComponent("run/user/1000")
+        try write("run/user/1000/podman/podman.sock", bytes: 0)
+        let podman = runtime.appendingPathComponent("podman/podman.sock")
+        let alias = runtime.appendingPathComponent("docker.sock")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: podman)
+        let cli = try dockerCLI()
+        let engine = try makeEngine(cli, executables: ["/usr/bin/docker"],
+                                    environment: ["XDG_RUNTIME_DIR": runtime.path], platform: .linux)
+
+        let report = engine.containerReport(now: now)
+        XCTAssertEqual(report.engines.map(\.kind), [.podmanRootless])
+        XCTAssertEqual(report.engines.first?.socket, podman.path)
+        XCTAssertEqual(report.images.count, 5)
+        XCTAssertTrue(report.triedSockets.contains(alias.path))
+        XCTAssertTrue(cli.called(["-H", "unix://" + podman.path, "version"]))
+        XCTAssertFalse(cli.called(["-H", "unix://" + alias.path, "version"]))
+        XCTAssertEqual(ContainerEndpoint.find(.dockerRootless, tools: engine.containerTools)?.kind, .podmanRootless)
+        let image = try XCTUnwrap(report.images.first)
+        let saved = ContainerImageRecord(engine: .dockerRootless, imageId: image.id, references: image.references,
+                                         sha256: String(repeating: "a", count: 64), size: 1, localBytes: image.bytes, host: "test")
+        XCTAssertTrue(report.isPresent(saved))
+    }
+
+    func testLinuxUsesNativePodmanFromPathWithoutDocker() throws {
+        let runtime = home.appendingPathComponent("run/user/1000")
+        try write("run/user/1000/podman/podman.sock", bytes: 0)
+        let socket = runtime.appendingPathComponent("podman/podman.sock").path
+        let cli = FakeCLI()
+        let id = String(repeating: "a", count: 64)
+        cli.on(["version"], "5.8.0\n")
+        cli.on(["image", "ls", "-q", "--no-trunc"], "\(id)\n")
+        cli.on(["image", "inspect", id], """
+            [{"Id":"\(id)","RepoTags":["localhost/demo:latest"],"Size":1500}]
+            """)
+        cli.on(["ps", "-aq", "--no-trunc"], "c1\n")
+        cli.on(["container", "inspect", "c1"], """
+            [{"Id":"c1","Name":"demo","Image":"\(id)","ImageName":"localhost/demo:latest","State":{"Running":true}}]
+            """)
+        cli.on(["volume", "ls", "-q"], "test_volume\n")
+        cli.on(["system", "df", "--format", "json"], """
+            [{"Type":"Images","RawSize":1500,"Size":"1.5kB"},{"Type":"Local Volumes","RawSize":22,"Size":"22B"}]
+            """)
+        let engine = try makeEngine(cli, executables: ["/custom/bin/podman"],
+                                    environment: ["XDG_RUNTIME_DIR": runtime.path, "PATH": "/custom/bin"], platform: .linux)
+
+        let report = engine.containerReport(now: now)
+        XCTAssertEqual(report.engines.map(\.kind), [.podmanRootless])
+        XCTAssertEqual(report.engines.first?.status, .running)
+        XCTAssertEqual(report.engines.first?.cli, "/custom/bin/podman")
+        XCTAssertEqual(report.engines.first?.dataBytes, 1522)
+        XCTAssertEqual(report.images.first?.id, id)
+        XCTAssertEqual(report.images.first?.use, .running)
+        XCTAssertEqual(report.volumes.map(\.name), ["test_volume"])
+        XCTAssertTrue(cli.called(["--url", "unix://" + socket, "version"]))
+        XCTAssertTrue(cli.called(["--url", "unix://" + socket, "volume", "ls", "-q"]))
+        XCTAssertFalse(cli.called(["-H"]))
+        XCTAssertFalse(cli.called(["system", "df", "-v"]))
     }
 
     func testDockerHostUnixSocketOutsideDefaultsIsScanned() throws {

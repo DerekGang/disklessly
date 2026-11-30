@@ -108,7 +108,7 @@ public struct ContainerEngineState: Equatable {
 
     public var kind: ContainerEngineKind
     public var status: Status
-    /// The CLI used for it (`container` or `docker`), when one was found.
+    /// The CLI used for it (`container`, `docker`, or `podman`), when one was found.
     public var cli: String?
     /// Docker API socket for the Docker-compatible engines.
     public var socket: String?
@@ -118,6 +118,14 @@ public struct ContainerEngineState: Equatable {
     public var dataBytes: UInt64?
     /// Why the image list is missing (engine stopped, CLI failed).
     public var note: String?
+    var aliases: Set<ContainerEngineKind> = []
+
+    var usesPodmanCLI: Bool { kind.isPodman && cli?.hasSuffix("/podman") == true }
+
+    var socketArguments: [String] {
+        guard let socket else { return [] }
+        return [usesPodmanCLI ? "--url" : "-H", "unix://" + socket]
+    }
 
     public func jsonObject() -> [String: Any] {
         var object: [String: Any] = ["engine": kind.rawValue, "title": kind.title, "status": status.rawValue,
@@ -142,6 +150,11 @@ public struct ContainerReport {
 
     public var reclaimableBytes: UInt64 { images.filter { !$0.use.blocksRemoval }.reduce(0) { $0 + $1.bytes } }
 
+    public func isPresent(_ record: ContainerImageRecord) -> Bool {
+        let kind = engines.first { $0.kind == record.engine || $0.aliases.contains(record.engine) }?.kind
+        return record.present(in: images, on: kind)
+    }
+
     public static func noEngineMessage(on platform: HostPlatform, triedSockets: [String]) -> String {
         let machine = platform == .linux ? "this machine" : "this Mac"
         guard !triedSockets.isEmpty else { return "No container engine on \(machine)" }
@@ -153,7 +166,7 @@ public struct ContainerReport {
             "engines": engines.map { $0.jsonObject() },
             "images": images.map { $0.jsonObject() },
             "volumes": volumes.map { $0.jsonObject() },
-            "offloaded": offloaded.map { $0.jsonObject(present: $0.present(in: images)) },
+            "offloaded": offloaded.map { $0.jsonObject(present: isPresent($0)) },
             "bytes": NSNumber(value: images.reduce(0) { $0 + $1.bytes }),
             "reclaimableBytes": NSNumber(value: reclaimableBytes),
             "recentDays": ContainerImages.recentDays,
@@ -180,6 +193,10 @@ public struct ContainerActionResult {
     }
 }
 
+private extension ContainerEngineKind {
+    var isPodman: Bool { self == .podman || self == .podmanRootless }
+}
+
 /// Where each engine lives on disk. Docker-compatible engines are reached through their own
 /// socket, so no docker context has to be switched.
 struct ContainerEndpoint {
@@ -187,6 +204,7 @@ struct ContainerEndpoint {
     var socket: String?
     var dataPaths: [String]
     var markers: [String]
+    var aliases: Set<ContainerEngineKind> = []
 
     static func all(home: String, environment: [String: String] = ProcessInfo.processInfo.environment,
                     platform: HostPlatform = .current) -> [ContainerEndpoint] {
@@ -257,16 +275,57 @@ struct ContainerEndpoint {
         URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
     }
 
+    /// A Docker compatibility symlink is commonly installed alongside Podman's own socket.
+    static func uniqueSockets(_ endpoints: [ContainerEndpoint], platform: HostPlatform) -> [ContainerEndpoint] {
+        guard platform == .linux else { return endpoints }
+        var positions: [String: Int] = [:]
+        var result: [ContainerEndpoint] = []
+        for var endpoint in endpoints {
+            guard let socket = endpoint.socket else {
+                result.append(endpoint)
+                continue
+            }
+            let key = socketKey(socket)
+            guard let position = positions[key] else {
+                positions[key] = result.count
+                result.append(endpoint)
+                continue
+            }
+            let current = result[position]
+            if endpoint.kind.isPodman && !current.kind.isPodman {
+                endpoint.aliases = current.aliases.union([current.kind])
+                result[position] = endpoint
+            } else {
+                result[position].aliases.insert(endpoint.kind)
+            }
+        }
+        return result
+    }
+
+    static func find(_ kind: ContainerEngineKind, tools: ContainerTools) -> ContainerEndpoint? {
+        let endpoints = all(home: tools.home, environment: tools.environment, platform: tools.platform)
+        return uniqueSockets(endpoints, platform: tools.platform).first {
+            $0.kind == kind || $0.aliases.contains(kind)
+        }
+    }
+
     static func appleCLI(_ tools: ContainerTools) -> String? {
         ["/opt/homebrew/bin/container", "/usr/local/bin/container"].first(where: tools.isExecutable)
     }
 
     /// Any docker CLI talks to any of these sockets with `-H`.
     static func dockerCLI(_ tools: ContainerTools) -> String? {
-        ["/opt/homebrew/bin/docker", "/usr/local/bin/docker", "/usr/bin/docker", "/bin/docker",
+        if tools.platform == .linux { return linuxCLI("docker", tools: tools) }
+        return ["/opt/homebrew/bin/docker", "/usr/local/bin/docker", "/usr/bin/docker", "/bin/docker",
          "/Applications/Docker.app/Contents/Resources/bin/docker",
          tools.home + "/.orbstack/bin/docker", "/Applications/OrbStack.app/Contents/MacOS/xbin/docker",
          tools.home + "/.dory/bin/docker", "/Applications/Dory.app/Contents/Resources/bin/docker"].first(where: tools.isExecutable)
+    }
+
+    static func linuxCLI(_ name: String, tools: ContainerTools) -> String? {
+        let paths = (tools.environment["PATH"] ?? "").split(separator: ":").filter { $0.hasPrefix("/") }.map(String.init)
+        let directories = paths + [tools.home + "/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        return directories.lazy.map { $0 + "/" + name }.first(where: tools.isExecutable)
     }
 }
 
@@ -286,7 +345,7 @@ extension DisklesslyEngine {
         let endpoints = ContainerEndpoint.all(home: tools.home, environment: tools.environment, platform: tools.platform)
         var report = ContainerReport(engines: [], images: [], volumes: [], offloaded: [],
                                      triedSockets: endpoints.compactMap(\.socket))
-        for endpoint in endpoints {
+        for endpoint in ContainerEndpoint.uniqueSockets(endpoints, platform: tools.platform) {
             guard case let (state, images, volumes)? = scanEngine(endpoint, tools: tools, now: now) else { continue }
             report.engines.append(state)
             report.images += images
@@ -301,24 +360,33 @@ extension DisklesslyEngine {
     func scanEngine(_ endpoint: ContainerEndpoint, tools: ContainerTools, now: Date) -> (ContainerEngineState, [ContainerImage], [ContainerVolume])? {
         let dataPaths = endpoint.dataPaths.filter(tools.exists)
         let socketHere = endpoint.socket.map(tools.exists) ?? false
-        let cli = endpoint.kind == .apple ? ContainerEndpoint.appleCLI(tools) : ContainerEndpoint.dockerCLI(tools)
+        let cli: String?
+        if endpoint.kind == .apple {
+            cli = ContainerEndpoint.appleCLI(tools)
+        } else if endpoint.kind.isPodman {
+            cli = ContainerEndpoint.linuxCLI("podman", tools: tools) ?? ContainerEndpoint.dockerCLI(tools)
+        } else {
+            cli = ContainerEndpoint.dockerCLI(tools)
+        }
         let installed = !dataPaths.isEmpty || socketHere || endpoint.markers.contains(where: tools.exists) || (endpoint.kind == .apple && cli != nil)
         guard installed else { return nil }
         var state = ContainerEngineState(kind: endpoint.kind, status: .stopped, cli: cli, socket: endpoint.socket, dataPaths: dataPaths,
-                                         dataBytes: allocatedBytes(dataPaths, tools: tools))
+                                         dataBytes: allocatedBytes(dataPaths, tools: tools), aliases: endpoint.aliases)
         guard let cli else {
             state.status = .noCli
-            state.note = endpoint.kind == .apple ? "container CLI not found" : "docker CLI not found"
+            if endpoint.kind == .apple { state.note = "container CLI not found" }
+            else if endpoint.kind.isPodman { state.note = "podman or docker CLI not found" }
+            else { state.note = "docker CLI not found" }
             return (state, [], [])
         }
         do {
             let (images, volumes) = endpoint.kind == .apple
                 ? try scanApple(cli: cli, tools: tools, dataDir: endpoint.dataPaths[0], now: now)
-                : try scanDocker(cli: cli, socket: endpoint.socket ?? "", kind: endpoint.kind, tools: tools, now: now, socketHere: socketHere)
+                : try scanDockerCompatible(cli: cli, state: state, tools: tools, now: now, socketHere: socketHere)
             state.status = .running
             if state.dataBytes == nil, endpoint.kind != .apple {
-                let host = ["-H", "unix://" + (endpoint.socket ?? "")]
-                if let data = try? tools.run(cli, host + ["system", "df", "--format", "{{json .}}"], 60) {
+                let format = state.usesPodmanCLI ? "json" : "{{json .}}"
+                if let data = try? tools.run(cli, state.socketArguments + ["system", "df", "--format", format], 60) {
                     state.dataBytes = ContainerParse.dockerSystemSize(data)
                 }
             }
@@ -361,16 +429,25 @@ extension DisklesslyEngine {
         return (ContainerParse.classify(images, containers: containers, now: now), volumes)
     }
 
-    private func scanDocker(cli: String, socket: String, kind: ContainerEngineKind, tools: ContainerTools, now: Date, socketHere: Bool) throws -> ([ContainerImage], [ContainerVolume]) {
+    private func scanDockerCompatible(cli: String, state: ContainerEngineState, tools: ContainerTools, now: Date,
+                                      socketHere: Bool) throws -> ([ContainerImage], [ContainerVolume]) {
+        let kind = state.kind
         guard socketHere else { throw DisklesslyError.unsupported("\(kind.title) is not running") }
-        let host = ["-H", "unix://" + socket]
+        let host = state.socketArguments
         _ = try tools.run(cli, host + ["version", "--format", "{{.Server.Version}}"], 10)
         let imageIds = ContainerParse.ids(try tools.run(cli, host + ["image", "ls", "-q", "--no-trunc"], Self.containerListTimeout))
         let images = imageIds.isEmpty ? [] : try ContainerParse.dockerImages(try tools.run(cli, host + ["image", "inspect"] + imageIds, Self.containerListTimeout), engine: kind)
         let containerIds = ContainerParse.ids(try tools.run(cli, host + ["ps", "-aq", "--no-trunc"], Self.containerListTimeout))
         let containers = containerIds.isEmpty ? [] : try ContainerParse.dockerContainers(try tools.run(cli, host + ["container", "inspect"] + containerIds, Self.containerListTimeout))
-        // Volume sizes need a full `system df`, which can be slow; leave them out if it is.
-        let volumes = ContainerParse.dockerVolumes((try? tools.run(cli, host + ["system", "df", "-v", "--format", "{{json .}}"], 60)) ?? Data(), engine: kind)
+        let volumes: [ContainerVolume]
+        if state.usesPodmanCLI {
+            let listed = (try? tools.run(cli, host + ["volume", "ls", "-q"], Self.containerListTimeout)) ?? Data()
+            volumes = ContainerParse.ids(listed).map { ContainerVolume(engine: kind, name: $0, bytes: nil, links: nil) }
+        } else {
+            // Volume sizes need a full `system df`, which can be slow; leave them out if it is.
+            let listed = (try? tools.run(cli, host + ["system", "df", "-v", "--format", "{{json .}}"], 60)) ?? Data()
+            volumes = ContainerParse.dockerVolumes(listed, engine: kind)
+        }
         return (ContainerParse.classify(images, containers: containers, now: now), volumes)
     }
 
@@ -413,8 +490,7 @@ extension DisklesslyEngine {
             throw DisklesslyError.usage("Container image keys look like <engine>/<id>, e.g. apple/sha256:…")
         }
         let id = String(key[key.index(after: slash)...])
-        guard let endpoint = ContainerEndpoint.all(home: tools.home, environment: tools.environment, platform: tools.platform)
-                .first(where: { $0.kind == kind }),
+        guard let endpoint = ContainerEndpoint.find(kind, tools: tools),
               case let (state, images, _)? = scanEngine(endpoint, tools: tools, now: Date()) else {
             throw DisklesslyError.unsupported("\(kind.title) is not on this machine")
         }
@@ -429,9 +505,7 @@ extension DisklesslyEngine {
     }
 
     private func engineCommand(_ state: ContainerEngineState, _ arguments: [String]) -> (String, [String]) {
-        let cli = state.cli ?? ""
-        if state.kind == .apple { return (cli, arguments) }
-        return (cli, ["-H", "unix://" + (state.socket ?? "")] + arguments)
+        (state.cli ?? "", state.socketArguments + arguments)
     }
 
     private func removeImage(_ image: ContainerImage, state: ContainerEngineState, tools: ContainerTools) throws {
@@ -533,13 +607,12 @@ extension DisklesslyEngine {
     public func restoreContainerImage(_ id: String, progress: (String) -> Void = { _ in }) throws -> ContainerActionResult {
         let tools = containerTools
         let record = try containerRecord(id)
-        guard let endpoint = ContainerEndpoint.all(home: tools.home, environment: tools.environment, platform: tools.platform)
-                .first(where: { $0.kind == record.engine }),
+        guard let endpoint = ContainerEndpoint.find(record.engine, tools: tools),
               case let (state, images, _)? = scanEngine(endpoint, tools: tools, now: Date()) else {
             throw DisklesslyError.unsupported("\(record.engine.title) is not on this machine")
         }
         guard state.status == .running else { throw DisklesslyError.unsupported("Start \(record.engine.title) first\(state.note.map { " (\($0))" } ?? "")") }
-        if record.present(in: images) {
+        if record.present(in: images, on: state.kind) {
             return ContainerActionResult(title: record.title, record: record, freedBytes: 0, uploaded: false, warning: "\(record.title) is already in \(record.engine.title)")
         }
         try FileManager.default.createDirectory(at: containersDir, withIntermediateDirectories: true)
@@ -558,7 +631,7 @@ extension DisklesslyEngine {
         let (cli, args) = engineCommand(state, state.kind == .apple ? ["image", "load", "--input", file.path] : ["load", "--input", file.path])
         _ = try tools.run(cli, args, Self.containerTransferTimeout)
         let after = scanEngine(endpoint, tools: tools, now: Date())?.1 ?? []
-        let warning = record.present(in: after) ? nil : "\(record.engine.title) loaded the tar, but no image with id \(ContainerImage.shortId(record.imageId)) showed up"
+        let warning = record.present(in: after, on: state.kind) ? nil : "\(record.engine.title) loaded the tar, but no image with id \(ContainerImage.shortId(record.imageId)) showed up"
         return ContainerActionResult(title: record.title, record: record, freedBytes: 0, uploaded: false, warning: warning)
     }
 }

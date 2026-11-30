@@ -50,8 +50,13 @@ XDG base directories, lower-case `disklessly`:
 
 If `DOCKER_HOST` is `unix:///path/to/socket` and that socket is not already
 listed, it is scanned as `Docker Engine (DOCKER_HOST)`. `tcp://` and `ssh://`
-values are ignored because Disklessly only manages local images. Podman is
-reached through its Docker-compatible API, so the `docker` CLI must be installed.
+values are ignored because Disklessly only manages local images. Docker and
+Podman CLI discovery uses absolute directories in `PATH`, then `~/bin` and
+standard system directories. Podman sockets use the `podman` CLI when available
+and otherwise use `docker` with the compatibility API. A Docker socket symlink
+to a known Podman socket is reported once as Podman. Saved images associated
+with the Docker alias still restore through the same socket. The native Podman
+CLI lists volumes by name and reports total storage usage when available.
 Restoring an image saved from a custom endpoint requires the same `DOCKER_HOST`
 to be set.
 

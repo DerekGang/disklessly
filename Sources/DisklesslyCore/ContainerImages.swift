@@ -261,16 +261,18 @@ public enum ContainerParse {
         return UInt64(value * scale)
     }
 
-    /// `docker system df --format '{{json .}}'`: one object per line, one line per category.
-    /// Sums the sizes of every category Docker reports.
+    /// Docker reports one JSON object per line, while Podman's native CLI returns a JSON array.
     public static func dockerSystemSize(_ data: Data) -> UInt64? {
         let categories: Set<String> = ["Images", "Containers", "Local Volumes", "Build Cache"]
+        let rows = ((try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]) ??
+            String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
+                (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+            }
         var total: UInt64 = 0
         var found = false
-        for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
-            guard let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-                  let type = object["Type"] as? String, categories.contains(type),
-                  let size = (object["Size"] as? String).flatMap(dockerSize) else { continue }
+        for row in rows {
+            guard let type = row["Type"] as? String, categories.contains(type),
+                  let size = (row["RawSize"] as? NSNumber)?.uint64Value ?? (row["Size"] as? String).flatMap(dockerSize) else { continue }
             total += size
             found = true
         }
@@ -307,7 +309,8 @@ public enum ContainerParse {
             let status = (state["Status"] as? String ?? "").lowercased()
             let running = (state["Running"] as? Bool) ?? (status == "running" || status == "restarting" || status == "paused")
             let active = [date(state["StartedAt"] as? String), date(state["FinishedAt"] as? String)].compactMap { $0 }.max()
-            return ContainerRef(name: name, imageId: item["Image"] as? String ?? "", imageReference: config["Image"] as? String ?? "",
+            return ContainerRef(name: name, imageId: item["Image"] as? String ?? "",
+                                imageReference: config["Image"] as? String ?? item["ImageName"] as? String ?? "",
                                 running: running, lastActive: active)
         }
     }
@@ -445,9 +448,9 @@ public struct ContainerImageRecord: Codable, Equatable {
         return try decoder.decode(ContainerImageRecord.self, from: data)
     }
 
-    /// The image is back in an engine here.
-    public func present(in images: [ContainerImage]) -> Bool {
-        images.contains { $0.engine == engine && ContainerParse.sameId($0.id, imageId) }
+    /// The image is back in its original engine, or the canonical engine for a socket alias.
+    public func present(in images: [ContainerImage], on canonicalEngine: ContainerEngineKind? = nil) -> Bool {
+        images.contains { $0.engine == (canonicalEngine ?? engine) && ContainerParse.sameId($0.id, imageId) }
     }
 
     public func jsonObject(present: Bool) -> [String: Any] {

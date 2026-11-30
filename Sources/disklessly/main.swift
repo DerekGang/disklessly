@@ -1025,7 +1025,7 @@ do {
             }
             print("In the repo")
             if report.offloaded.isEmpty { print("  none") }
-            for o in report.offloaded { print("  \(o.engine.title)  \(o.title)  \(sizeText(o.size))  \(o.id)\(o.present(in: report.images) ? "  (also here)" : "")") }
+            for o in report.offloaded { print("  \(o.engine.title)  \(o.title)  \(sizeText(o.size))  \(o.id)\(report.isPresent(o) ? "  (also here)" : "")") }
             if let repoError = report.repoError { print("  repo unavailable: \(repoError)") }
         case "offload": done(try engine.offloadContainerImage(try target()), "Offloaded")
         case "restore": done(try engine.restoreContainerImage(try target()), "Restored")
