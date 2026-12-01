@@ -19,7 +19,7 @@ private func makeProcess(_ script: String) -> Process {
     return process
 }
 
-let large = makeProcess("yes o | head -c 1048576; yes e | head -c 1048576 >&2")
+let large = makeProcess("yes o 2>/dev/null | head -c 1048576; yes e 2>/dev/null | head -c 1048576 >&2")
 let startedLarge = Date()
 let largeResult = try ProcessCapture.run(large, timeout: 10)
 let largeSeconds = Date().timeIntervalSince(startedLarge)

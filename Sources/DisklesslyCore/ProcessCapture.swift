@@ -26,10 +26,24 @@ public struct ProcessCaptureResult: Equatable {
 ///
 /// A timeout covers both the direct child and EOF on its output pipes. If the
 /// child exits but a descendant keeps those pipes open, the capture still
-/// times out and returns the bytes seen so far. Cleanup deliberately targets
-/// only the direct child: descendants may survive when they escape or ignore
-/// its termination, because killing the inherited process group could also
-/// kill the caller or unrelated children.
+/// times out and returns the bytes seen so far.
+///
+/// Linux/Foundation quirk (#91 review): `Process` watches its internal exit
+/// socket pair, whose child end is inherited by the child *and every
+/// descendant*; Foundation only waitpids and fires `terminationHandler` after
+/// the last holder closes it. The loop therefore observes the direct child
+/// independently with `waitid(WNOWAIT)` (never reaping, so Foundation's own
+/// waitpid stays intact).
+///
+/// Timeout cleanup signals the whole spawned process group. Foundation launches
+/// every `Process` with `POSIX_SPAWN_SETPGROUP` and no explicit pgid, so the
+/// child is a group leader with pgid equal to its pid on both Darwin and
+/// corelibs-foundation (verified on macOS and Ubuntu 22.04/Swift 6.1);
+/// descendants inherit that group. `kill(-pid, ...)` thus reaps the direct
+/// child and escaping descendants together without signalling the caller's own
+/// group. After the group is gone the inherited exit-socket holders close and
+/// Foundation reaps the child; the run waits briefly for that so
+/// `Process.isRunning` is accurate on return.
 public enum ProcessCapture {
     private struct PipeDrain {
         let pipe: Pipe
@@ -42,6 +56,9 @@ public enum ProcessCapture {
     private static let cleanupGrace: TimeInterval = 0.25
     private static let terminationGrace: TimeInterval = 0.5
     private static let killGrace: TimeInterval = 1
+    // After a group SIGKILL, wait for Foundation's own waitpid/socket callback
+    // to mark the Process finished so `process.isRunning` is false on return.
+    private static let foundationReapGrace: TimeInterval = 0.5
     private static let readBufferSize = 64 * 1024
 
     public static func run(_ process: Process, timeout: TimeInterval? = nil) throws -> ProcessCaptureResult {
@@ -119,6 +136,10 @@ public enum ProcessCapture {
 
             if let readerDeadline, hasReached(readerDeadline) {
                 timedOut = true
+                // The direct child has exited (or was never observed) but a descendant still holds the output pipes
+                // (and, on Linux, Foundation's exit socket). Tear down the whole spawned group so the orphan cannot
+                // outlive the capture and keep `Process.isRunning` true; the observed direct-child status is retained.
+                signalProcessGroup(process.processIdentifier, SIGKILL)
                 closeOpenPipes(&drains)
                 break
             }
@@ -128,7 +149,10 @@ public enum ProcessCapture {
                 timedOut = true
                 terminationRequested = true
                 terminationDeadline = now + terminationGrace
-                process.terminate()
+                // Signal the whole group: `/bin/sh -c "sleep 30"` on Linux dash forks `sleep` instead of exec'ing it,
+                // and that descendant inherits the pipes and Foundation's exit socket. Signalling only the direct child
+                // leaves the orphan alive and the Foundation completion path stalled.
+                signalProcessGroup(process.processIdentifier, SIGTERM)
                 continue
             }
 
@@ -136,7 +160,7 @@ public enum ProcessCapture {
                let terminationDeadline, hasReached(terminationDeadline, now: now) {
                 escalationRequested = true
                 killDeadline = now + killGrace
-                kill(process.processIdentifier, SIGKILL)
+                signalProcessGroup(process.processIdentifier, SIGKILL)
                 continue
             }
 
@@ -152,12 +176,35 @@ public enum ProcessCapture {
             }
         }
 
+        // When completion was observed via waitid rather than Foundation's own handler, give Foundation's socket
+        // callback (and its asynchronous terminationHandler thread) a bounded moment to reap the child and clear
+        // `Process.isRunning`. After a group kill every inherited socket holder is gone, so this normally wakes in
+        // milliseconds. The semaphore is only waited on when the handler has not already fired, so successful runs
+        // pay no extra latency.
+        if !foundationReaped {
+            _ = finished.wait(timeout: .now() + foundationReapGrace)
+        }
+
         return ProcessCaptureResult(
             status: resultStatus(processDone: processDone, processReaped: processReaped, foundationReaped: foundationReaped, observedStatus: observedExitStatus, process: process),
             stdout: drains[0].bytes,
             stderr: drains[1].bytes,
             timedOut: timedOut
         )
+    }
+
+    /// Signals the spawned process group (`kill(-pid, sig)`), which Foundation creates with pgid == child pid on
+    /// both Darwin and Linux and which descendants inherit. Falls back to signalling the direct child alone if the
+    /// group no longer exists or the group kill is rejected. Never signals the caller's own group.
+    private static func signalProcessGroup(_ pid: pid_t, _ signal: Int32) {
+        if kill(-pid, signal) == 0 { return }
+        if errno == ESRCH {
+            // Group already gone; the direct child may still be a zombie or the pid may be reused — a direct signal
+            // is the best-effort fallback and matches the pre-group behaviour.
+            _ = kill(pid, signal)
+        } else {
+            _ = kill(pid, signal)
+        }
     }
 
     /// Status to report: prefer the direct-child exit observed via `waitid(WNOWAIT)` (available even when Foundation’s
@@ -176,9 +223,26 @@ public enum ProcessCapture {
         var info = siginfo_t()
         let rc = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
         if rc != 0 { return nil }
-        // With WNOHANG a still-running child leaves si_pid at 0.
-        if info.si_pid != pid { return nil }
-        return info.si_status
+        // With WNOHANG a still-running child leaves the exit pid at 0.
+        //
+        // The POSIX `si_pid` / `si_status` spellings are C macros/accessors in
+        // glibc and are not imported as Swift members of `siginfo_t`; the
+        // SIGCHLD waitid payload is `_sifields._sigchld`. On Darwin they are
+        // real struct fields. Using the wrong spelling fails Linux Swift 6.1
+        // compilation (the CI matrix the upstream review targets).
+        #if canImport(Glibc)
+        // glibc spells the SIGCHLD payload fields `si_pid`/`si_status` inside
+        // `_sifields._sigchld`; the top-level `si_pid`/`si_status` names are
+        // function-like/object macros that Swift's Clang importer does not
+        // expose as members (verified against Swift 6.1 on Ubuntu 22.04).
+        let observedPid = info._sifields._sigchld.si_pid
+        let observedStatus = info._sifields._sigchld.si_status
+        #else
+        let observedPid = info.si_pid
+        let observedStatus = info.si_status
+        #endif
+        if observedPid != pid { return nil }
+        return observedStatus
     }
 
     private static func makeReaderDeadline(after deadline: DispatchTime?) -> DispatchTime? {
