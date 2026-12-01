@@ -150,16 +150,16 @@ final class StateStoreTests: XCTestCase {
             "valid-large-bytes": {"bytes": 10000000000000000000},
             "overflow-bytes": {"bytes": 18446744073709551616},
             "fractional-bytes": {"bytes": 1.5},
-            "bad-dev": {"verified": {"sha256": "x", "fingerprint": {"dev": 10000000000000000000, "ino": "1", "size": "1", "mtimeNs": "1"}}},
-            "bad-ino": {"verified": {"sha256": "x", "fingerprint": {"dev": "1", "ino": 10000000000000000000, "size": "1", "mtimeNs": "1"}}},
-            "bad-size": {"verified": {"sha256": "x", "fingerprint": {"dev": "1", "ino": "1", "size": 10000000000000000000, "mtimeNs": "1"}}},
+            "bad-dev": {"verified": {"sha256": "x", "fingerprint": {"dev": 18446744073709551616, "ino": "1", "size": "1", "mtimeNs": "1"}}},
+            "bad-ino": {"verified": {"sha256": "x", "fingerprint": {"dev": "1", "ino": 18446744073709551616, "size": "1", "mtimeNs": "1"}}},
+            "bad-size": {"verified": {"sha256": "x", "fingerprint": {"dev": "1", "ino": "1", "size": 18446744073709551616, "mtimeNs": "1"}}},
             "bad-mtime": {"verified": {"sha256": "x", "fingerprint": {"dev": "1", "ino": "1", "size": "1", "mtimeNs": 9223372036854775808}}}
           },
           "restored": {
             "overflow-epoch": {"epoch": 9223372036854775808},
             "overflow-post": {"postQuitRanForEpoch": 10000000000000000000},
             "overflow-pid": {"owner": {"pid": 2147483648, "start": "1"}},
-            "overflow-start": {"owner": {"pid": 1, "start": 10000000000000000000}}
+            "overflow-start": {"owner": {"pid": 1, "start": 18446744073709551616}}
           }
         }
         """
@@ -185,7 +185,9 @@ final class StateStoreTests: XCTestCase {
             XCTAssertEqual(state.restored["overflow-pid"]?.owner.pid, 0)
             XCTAssertEqual(state.restored["overflow-pid"]?.extra["owner.pid"], .integer(2_147_483_648))
             XCTAssertEqual(state.restored["overflow-start"]?.owner.start, 0)
-            XCTAssertEqual(state.restored["overflow-start"]?.extra["owner.start"], .unsigned(10_000_000_000_000_000_000))
+            // 2^64 is a genuine UInt64 overflow: JSON decodes it as a Double that `UInt64(exactly:)` rejects, so it
+            // stays in extra as `.number(Double(UInt64.max))` (the same path as `overflow-bytes`).
+            XCTAssertEqual(state.restored["overflow-start"]?.extra["owner.start"], .number(Double(UInt64.max)))
         }
 
         verify(store.load())
