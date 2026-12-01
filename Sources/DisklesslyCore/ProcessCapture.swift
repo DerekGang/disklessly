@@ -66,6 +66,11 @@ public enum ProcessCapture {
 
         var processDone = false
         var processReaped = true
+        // Set by Process's own terminationHandler, i.e. once Foundation has waitpid-reaped the child. On Linux that
+        // handler can be delayed by descendants inheriting its internal exit socket; the waitid probe below observes
+        // the direct child independently (WNOWAIT, so Foundation still reaps it).
+        var foundationReaped = false
+        var observedExitStatus: Int32?
         var timedOut = false
         var terminationRequested = false
         var escalationRequested = false
@@ -76,6 +81,7 @@ public enum ProcessCapture {
         while true {
             if !processDone, finished.wait(timeout: .now()) == .success {
                 processDone = true
+                foundationReaped = true
                 if let deadline, hasReached(deadline) {
                     timedOut = true
                 }
@@ -86,6 +92,21 @@ public enum ProcessCapture {
 
             if !processDone, finished.wait(timeout: .now()) == .success {
                 processDone = true
+                foundationReaped = true
+                if let deadline, hasReached(deadline) {
+                    timedOut = true
+                }
+                readerDeadline = makeReaderDeadline(after: deadline)
+            }
+
+            // Linux-only Foundation quirk (#91 review): Process's terminationHandler fires only after every holder of
+            // its internal exit socket (the child and all descendants) closes it. A grandchild that outlives the direct
+            // child keeps that socket open, so the semaphore never signals even though the direct child is a zombie.
+            // Observe the direct child with waitid(P_PID, WEXITED|WNOHANG|WNOWAIT): it never waits on descendants and
+            // does not reap, leaving Foundation's own waitpid intact. One code path covers macOS and Linux.
+            if !processDone, let observedStatus = observeDirectChildExit(process.processIdentifier) {
+                processDone = true
+                observedExitStatus = observedStatus
                 if let deadline, hasReached(deadline) {
                     timedOut = true
                 }
@@ -132,11 +153,32 @@ public enum ProcessCapture {
         }
 
         return ProcessCaptureResult(
-            status: processDone && processReaped ? process.terminationStatus : -1,
+            status: resultStatus(processDone: processDone, processReaped: processReaped, foundationReaped: foundationReaped, observedStatus: observedExitStatus, process: process),
             stdout: drains[0].bytes,
             stderr: drains[1].bytes,
             timedOut: timedOut
         )
+    }
+
+    /// Status to report: prefer the direct-child exit observed via `waitid(WNOWAIT)` (available even when Foundation’s
+    /// terminationHandler is delayed by descendants holding its exit socket on Linux); fall back to Foundation’s
+    /// reaped `terminationStatus`. The conservative escalation path that could not confirm the kill reports -1.
+    private static func resultStatus(processDone: Bool, processReaped: Bool, foundationReaped: Bool, observedStatus: Int32?, process: Process) -> Int32 {
+        guard processDone, processReaped else { return -1 }
+        if let observedStatus { return observedStatus }
+        return process.terminationStatus
+    }
+
+    /// Observes the direct child’s exit without reaping it (`WNOHANG | WNOWAIT`), so Foundation’s own `waitpid` still
+    /// reaps the process and its `terminationHandler` fires normally. Returns nil while the child is still running or
+    /// after Foundation has already reaped it (then the semaphore path owns completion). Never waits on descendants.
+    private static func observeDirectChildExit(_ pid: pid_t) -> Int32? {
+        var info = siginfo_t()
+        let rc = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+        if rc != 0 { return nil }
+        // With WNOHANG a still-running child leaves si_pid at 0.
+        if info.si_pid != pid { return nil }
+        return info.si_status
     }
 
     private static func makeReaderDeadline(after deadline: DispatchTime?) -> DispatchTime? {
