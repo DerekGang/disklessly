@@ -1211,8 +1211,6 @@ public struct ManagementActions {
                 _ = try engine.prefetch(manifest)
             case .launch, .restore:
                 if kind == .restore { manifest.mode = .restore }
-                progress.phase("download")
-                _ = try engine.prefetch(manifest)
                 progress.phase("open")
                 try launchSupervised(engine, manifest)
                 progress.phase("running")

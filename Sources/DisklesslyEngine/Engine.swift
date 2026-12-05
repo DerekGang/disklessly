@@ -782,12 +782,10 @@ public struct DisklesslyEngine {
             if pinned {
                 lease = MountLease.tryAcquire(stateDir: config.stateDir, name: manifest.imageId)
                 if lease == nil {
-                    let paths = CachePaths(cacheDir: config.cacheDir, mountRoot: config.mountRoot)
-                    let usableMountedCache = manifest.mode == .mount
-                        && recordedLiveMount(manifest, mount: paths.mount(manifest.imageId), ops: mountOpsOverride ?? .live) != nil
-                        && hasVerifiedCacheStamp(manifest, at: paths.image(manifest.imageId))
                     // A running mount's supervisor already protects a verified cache copy.
-                    if !usableMountedCache { lease = try requireCacheImageLease(manifest) }
+                    if protectedMountedCache(manifest) == nil {
+                        lease = try requireCacheImageLease(manifest)
+                    }
                 }
             }
             defer { lease?.release() }
@@ -1108,10 +1106,30 @@ public struct DisklesslyEngine {
 
     public func prefetch(_ manifest: ImageManifest) throws -> URL {
         try restore.withLock(manifest.bundleId) {
+            if var lease = MountLease.tryAcquire(stateDir: config.stateDir, name: manifest.imageId) {
+                defer { lease.release() }
+                return try prefetchLocked(manifest)
+            }
+            if let cache = protectedMountedCache(manifest) {
+                _ = try enforceCacheQuota(justUsed: manifest.imageId)
+                return cache
+            }
             var lease = try requireCacheImageLease(manifest)
             defer { lease.release() }
             return try prefetchLocked(manifest)
         }
+    }
+
+    /// Returns the verified cached image when an active mount's supervisor already
+    /// holds the image lease and protects that cache entry.
+    private func protectedMountedCache(_ manifest: ImageManifest) -> URL? {
+        guard manifest.mode == .mount else { return nil }
+        let paths = CachePaths(cacheDir: config.cacheDir, mountRoot: config.mountRoot)
+        let cache = paths.image(manifest.imageId)
+        guard FileManager.default.fileExists(atPath: cache.path),
+              recordedLiveMount(manifest, mount: paths.mount(manifest.imageId), ops: mountOpsOverride ?? .live) != nil,
+              hasVerifiedCacheStamp(manifest, at: cache) else { return nil }
+        return cache
     }
 
     func requireCacheImageLease(_ manifest: ImageManifest) throws -> MountLease {

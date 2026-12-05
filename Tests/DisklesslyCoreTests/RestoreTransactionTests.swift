@@ -933,6 +933,26 @@ final class RestoreTransactionTests: XCTestCase {
         XCTAssertEqual(world.trace.opened.count, 1)
     }
 
+    func testDashboardLaunchForwardsActiveRestoreWithAHeldImageLease() throws {
+        let world = try RestoreWorld()
+        defer { world.cleanup() }
+        world.engine.restore.services.detachWatcher = true
+        try world.launch(wait: false)
+        world.trace.probe = .busy
+        var imageLease = try XCTUnwrap(MountLease.tryAcquire(stateDir: world.engine.config.stateDir, name: world.manifest.imageId))
+        defer { imageLease.release() }
+
+        var phases: [String] = []
+        let actions = ManagementActions.live(world.engine)
+        try actions.perform(.launch, world.manifest.name, UIJobOptions(), UIJobProgress({ phases.append($0) }))
+        try actions.perform(.restore, world.manifest.name, UIJobOptions(), UIJobProgress({ phases.append($0) }))
+
+        XCTAssertEqual(world.trace.opened.count, 3)
+        XCTAssertEqual(world.trace.attached.count, 1)
+        XCTAssertEqual(phases.last, "running")
+        XCTAssertNil(MountLease.tryAcquire(stateDir: world.engine.config.stateDir, name: world.manifest.imageId))
+    }
+
     private func waitUntil(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
