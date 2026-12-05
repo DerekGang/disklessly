@@ -96,6 +96,40 @@ final class ReleaseLayoutTests: XCTestCase {
         XCTAssertEqual((config["quotaBytes"] as? NSNumber)?.uint64Value, 200 * 1024 * 1024)
     }
 
+    // #92 review follow-up: `--quota 0` would persist a zero quota and the next eviction empties the cache; the CLI
+    // must reject it as a usage error (exit 2) before creating the repository or config.
+    func testInitRejectsZeroQuotaWithoutCreatingRepository() throws {
+        let binary = try cliBinary()
+        for quota in ["0", "0G", "0M", "0.0GiB"] {
+            let result = try run(binary, [
+                "init", "--backend", "local",
+                "--root", root.appendingPathComponent("repo-\(quota)").path,
+                "--cache-dir", root.appendingPathComponent("cache-\(quota)").path,
+                "--quota", quota,
+            ])
+            XCTAssertEqual(result.reason, .exit, "\(quota): crashed: \(result.err)")
+            XCTAssertEqual(result.status, 2, "\(quota): \(result.out)\(result.err)")
+            XCTAssertTrue(result.err.contains("--quota"), "\(quota): \(result.err)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("state/config.json").path), "\(quota) saved config")
+        }
+    }
+
+    // #92 review nit: a standalone init help token prints usage with exit 0, but `-h` as an option's value
+    // (`init --root -h`) is a missing-value usage error (exit 2), not a help request.
+    func testInitHelpTokenVersusHelpAsOptionValue() throws {
+        let binary = try cliBinary()
+        for helpArgs in [["init", "--help"], ["init", "-h"], ["init", "--backend", "local", "-h"]] {
+            let result = try run(binary, helpArgs)
+            XCTAssertEqual(result.reason, .exit, "\(helpArgs): crashed: \(result.err)")
+            XCTAssertEqual(result.status, 0, "\(helpArgs): expected usage exit 0, got \(result.status): \(result.err)")
+            XCTAssertTrue(result.out.contains("init"), "\(helpArgs): help output missing init usage: \(result.out)")
+        }
+        let swallowed = try run(binary, ["init", "--root", "-h"])
+        XCTAssertEqual(swallowed.reason, .exit, swallowed.err)
+        XCTAssertEqual(swallowed.status, 2, "`init --root -h` must be a usage error, got \(swallowed.status): \(swallowed.out)\(swallowed.err)")
+        XCTAssertTrue(swallowed.err.contains("--root requires a value"), swallowed.err)
+    }
+
     func testGcJsonRuns() throws {
         let binary = try cliBinary()
         XCTAssertEqual(try run(binary, ["init", "--json"]).status, 0)

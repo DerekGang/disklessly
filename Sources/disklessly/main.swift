@@ -322,8 +322,10 @@ do {
         if json { emit(["version":EngineInstall.version,"revision":EngineInstall.revision,"schema":"image/1","commit":EngineInstall.commit,"buildDate":EngineInstall.buildDate,"arch":EngineInstall.arch,"schemas":["stub":"stub/1","state":"state/2","image":"image/1"]] as [String: Any]) }
         else { printVersionLine() }
     case "init":
-        if args.contains("--help") || args.contains("-h") { usage() }
+        // Help is decided inside InitArguments.parse so a `-h`/`--help` that is an option's value
+        // (`init --root -h`) is reported as a missing value instead of printing help and exiting 0 (#92 review nit).
         let parsed = try InitArguments.parse(args)
+        if parsed.helpRequested { usage() }
         if let backend = parsed.backend { config.backend = backend }
         if let root = parsed.root { config.repoPath = root }
         if let cacheDir = parsed.cacheDir { config.cacheDir = cacheDir }

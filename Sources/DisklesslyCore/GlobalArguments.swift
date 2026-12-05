@@ -45,12 +45,17 @@ public struct InitArguments: Equatable {
     public var root: String?
     public var cacheDir: String?
     public var quotaBytes: UInt64?
+    /// True when `--help`/`-h` appears as a standalone init flag. The CLI prints usage and exits 0; the parser
+    /// reports it instead of the CLI scanning argv (which used to swallow `-h` when it was an option's value, #92
+    /// review nit).
+    public var helpRequested: Bool
 
-    public init(backend: String? = nil, root: String? = nil, cacheDir: String? = nil, quotaBytes: UInt64? = nil) {
+    public init(backend: String? = nil, root: String? = nil, cacheDir: String? = nil, quotaBytes: UInt64? = nil, helpRequested: Bool = false) {
         self.backend = backend
         self.root = root
         self.cacheDir = cacheDir
         self.quotaBytes = quotaBytes
+        self.helpRequested = helpRequested
     }
 
     public static func parse(_ args: [String]) throws -> InitArguments {
@@ -59,6 +64,13 @@ public struct InitArguments: Equatable {
         let known: Set<String> = ["--backend", "--root", "--cache-dir", "--quota"]
         while let flag = rest.first {
             rest.removeFirst()
+            // A help token standing as a flag is a help request. A `-h`/`--help` that is the *value* of the previous
+            // option never reaches here: the value guard below rejects dash-prefixed values for these options first
+            // (except `--quota -h`, which then fails size parsing), so `init --root -h` is a usage error, not help.
+            if flag == "--help" || flag == "-h" {
+                parsed.helpRequested = true
+                continue
+            }
             guard known.contains(flag) else {
                 if flag.hasPrefix("-") {
                     throw DisklesslyError.usage("Unknown option: \(flag)")
@@ -74,7 +86,15 @@ public struct InitArguments: Equatable {
             case "--backend": parsed.backend = value
             case "--root": parsed.root = value
             case "--cache-dir": parsed.cacheDir = value
-            case "--quota": parsed.quotaBytes = try RecommendArguments.parseSize(value)
+            case "--quota":
+                parsed.quotaBytes = try RecommendArguments.parseSize(value)
+                // `--quota 0` (or `0G`/`0M`) persists zero, under which CachePlanner evicts every cached image
+                // except the just-used one on the next pass — a typo such as `--quota 0G` would silently empty the
+                // cache. The environment override DISKLESSLY_QUOTA_BYTES=0 remains the explicit "no cache" escape hatch
+                // (Engine reads it directly); the documented CLI flag requires a positive size (#92 review decision).
+                if parsed.quotaBytes == 0 {
+                    throw DisklesslyError.usage("--quota must be a positive size; 0 means the cache is never retained. To run with no cache, set DISKLESSLY_QUOTA_BYTES=0")
+                }
             default: break
             }
         }
