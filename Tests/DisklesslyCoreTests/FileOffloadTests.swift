@@ -134,6 +134,62 @@ final class FileOffloadTests: XCTestCase {
         XCTAssertEqual(scan.items.map(\.name), ["old"])
     }
 
+    // MARK: Hard links (#94)
+
+    func testRegularFileLinkCountCountsDirectoryEntriesAndRejectsDirectories() throws {
+        let single = try write("Store/single.bin", bytes: 128)
+        XCTAssertEqual(DisklesslyEngine.regularFileLinkCount(single.path), 1)
+        let linked = try write("Store/linked.bin", bytes: 128)
+        let other = home.appendingPathComponent("Store/linked-alias.bin")
+        try FileManager.default.linkItem(atPath: linked.path, toPath: other.path)
+        XCTAssertEqual(DisklesslyEngine.regularFileLinkCount(linked.path), 2)
+        let dir = home.appendingPathComponent("Store")
+        XCTAssertNil(DisklesslyEngine.regularFileLinkCount(dir.path))
+        XCTAssertNil(DisklesslyEngine.regularFileLinkCount(home.appendingPathComponent("Store/missing.bin").path))
+    }
+
+    func testOffloadRefusesAHardLinkedFileAndLeavesNoPlaceholder() throws {
+        let engine = try engine()
+        let original = try write("Store/h1.bin", bytes: 100_000)
+        let second = home.appendingPathComponent("Store/h2.bin")
+        try FileManager.default.linkItem(atPath: original.path, toPath: second.path)
+        XCTAssertEqual(DisklesslyEngine.regularFileLinkCount(original.path), 2)
+
+        XCTAssertThrowsError(try engine.offloadFile(original.path)) { error in
+            guard case DisklesslyError.usage(let message) = error else {
+                return XCTFail("expected a usage error, got \(error)")
+            }
+            XCTAssertTrue(message.contains("2 hard links"), message)
+            XCTAssertTrue(message.contains("--force"), message)
+        }
+
+        // Nothing was moved or stored: both names still resolve to the data and no placeholder/repo object exists.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        let placeholderURL = FilePlaceholder.placeholderURL(for: original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: placeholderURL.path))
+        // The refusal happens before the repo's files/objects collection is created, so the directory may not exist.
+        let objectsDir = root.appendingPathComponent("repo/files/objects").path
+        let repoFiles = (try? FileManager.default.contentsOfDirectory(atPath: objectsDir)) ?? []
+        XCTAssertTrue(repoFiles.isEmpty, "refused offload must not write repo objects: \(repoFiles)")
+    }
+
+    func testOffloadHardLinkedFileWithForceProceedsAndKeepsTheOtherLink() throws {
+        let engine = try engine()
+        let original = try write("Store/h1.bin", bytes: 100_000)
+        let sha = try SHA256Digest.hexFile(original)
+        let second = home.appendingPathComponent("Store/h2.bin")
+        try FileManager.default.linkItem(atPath: original.path, toPath: second.path)
+
+        let result = try engine.offloadFile(original.path, forceHardLinks: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path), "the offloaded name is replaced by its placeholder")
+        // The other directory entry keeps the inode and its bytes; the link count is now one.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        XCTAssertEqual(DisklesslyEngine.regularFileLinkCount(second.path), 1)
+        XCTAssertEqual(try SHA256Digest.hexFile(second), sha)
+        XCTAssertEqual(result.placeholder.sha256, sha)
+    }
+
     // MARK: Round trip
 
     func testFileRoundTrip() throws {
