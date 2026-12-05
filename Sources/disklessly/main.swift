@@ -1026,9 +1026,12 @@ do {
         case "list":
             let report = engine.containerReport()
             if json { emit(report.jsonObject()); break }
-            if report.engines.isEmpty { print("No container engine on this Mac") }
+            if report.engines.isEmpty {
+                print(ContainerReport.noEngineMessage(on: .current, triedSockets: report.triedSockets))
+            }
             for state in report.engines {
-                print("\(state.kind.title)  \(state.status.rawValue)  \(sizeText(state.dataBytes)) on disk\(state.note.map { "  (\($0))" } ?? "")")
+                let disk = state.dataBytes.map { "  \(sizeText($0)) on disk" } ?? "  disk size unavailable"
+                print("\(state.kind.title)  \(state.status.rawValue)\(disk)\(state.note.map { "  (\($0))" } ?? "")")
                 for image in report.images where image.engine == state.kind {
                     let users = image.containers.isEmpty ? "" : "  [\(image.containers.joined(separator: ", "))]"
                     print("  \(image.title)  \(sizeText(image.bytes))  \(image.use.rawValue)\(users)  \(image.key)")
@@ -1039,7 +1042,7 @@ do {
             }
             print("In the repo")
             if report.offloaded.isEmpty { print("  none") }
-            for o in report.offloaded { print("  \(o.engine.title)  \(o.title)  \(sizeText(o.size))  \(o.id)\(o.present(in: report.images) ? "  (also here)" : "")") }
+            for o in report.offloaded { print("  \(o.engine.title)  \(o.title)  \(sizeText(o.size))  \(o.id)\(report.isPresent(o) ? "  (also here)" : "")") }
             if let repoError = report.repoError { print("  repo unavailable: \(repoError)") }
         case "offload": done(try engine.offloadContainerImage(try target()), "Offloaded")
         case "restore": done(try engine.restoreContainerImage(try target()), "Restored")

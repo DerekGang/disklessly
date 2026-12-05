@@ -78,7 +78,7 @@ public enum KnownLocations {
         var names = Set(iCloudFolders + legacyStateFolders + ["Disklessly"])
         for path in [config.stateDir, config.cacheDir] { names.insert(URL(fileURLWithPath: path).lastPathComponent) }
         let library = home + "/Library/"
-        for endpoint in ContainerEndpoint.all(home: home) {
+        for endpoint in ContainerEndpoint.all(home: home, platform: .macOS) {
             for path in endpoint.dataPaths where path.hasPrefix(library) {
                 // ~/Library/<parent>/<name>/...: the folder the big items would list is <name>.
                 let parts = path.dropFirst(library.count).split(separator: "/")
