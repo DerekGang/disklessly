@@ -1,4 +1,9 @@
 import XCTest
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
 @testable import DisklesslyCore
 @testable import DisklesslyEngine
 
@@ -271,7 +276,7 @@ final class ContainerImagesTests: XCTestCase {
         try write(".orbstack/run/docker.sock", bytes: 0)
         try write("Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img", bytes: 400_000)
         let cli = try dockerCLI()
-        let engine = try makeEngine(cli, executables: ["/opt/homebrew/bin/docker"])
+        let engine = try makeEngine(cli, executables: ["/opt/homebrew/bin/docker"], platform: .macOS)
         return (cli, engine)
     }
 
@@ -412,6 +417,50 @@ final class ContainerImagesTests: XCTestCase {
         XCTAssertEqual(unknown.jsonObject()["dataBytesKnown"] as? Bool, false)
     }
 
+    func testAllocatedBytesReturnsNilForUnreadableSubdirectoryAndFallsBackToSystemDF() throws {
+        XCTAssertNil(ContainerTools.allocatedBytes(at: home.appendingPathComponent("does-not-exist").path))
+
+        try write("data/containers/storage/blob", bytes: 40_000)
+        let containersDir = home.appendingPathComponent("data/containers")
+        let storageDir = containersDir.appendingPathComponent("storage")
+        XCTAssertGreaterThan(ContainerTools.allocatedBytes(at: containersDir.path) ?? 0, 0)
+
+        try XCTSkipIf(geteuid() == 0, "root ignores POSIX directory permission bits")
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: containersDir.path)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: storageDir.path)
+        }
+
+        // Readable top-level dir (0755) with unreadable nested storage dir (0000), as in /var/lib/containers/storage.
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: storageDir.path)
+        XCTAssertNil(ContainerTools.allocatedBytes(at: containersDir.path))
+
+        // Non-searchable nested dir (0400) where contentsOfDirectory succeeds but lstat on children fails with EACCES.
+        try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: storageDir.path)
+        XCTAssertNil(ContainerTools.allocatedBytes(at: containersDir.path))
+
+        // End-to-end: unreadable nested storage dir triggers `system df` fallback instead of returning 0 B.
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: storageDir.path)
+        let runtime = home.appendingPathComponent("run/user/1000")
+        try write("run/user/1000/podman/podman.sock", bytes: 0)
+        let cli = try dockerCLI()
+        cli.on(["system", "df", "--format", "{{json .}}"], dockerSystemSummary)
+        let engine = try makeEngine(
+            cli,
+            executables: ["/usr/bin/docker"],
+            environment: ["XDG_RUNTIME_DIR": runtime.path, "XDG_DATA_HOME": home.appendingPathComponent("data").path],
+            platform: .linux,
+            allocated: { ContainerTools.allocatedBytes(at: $0) })
+
+        let report = engine.containerReport(now: now)
+        XCTAssertEqual(report.engines.map(\.kind), [.podmanRootless])
+        XCTAssertEqual(report.engines.first?.dataBytes, 1_237_000_000 + 1_264_000_000 + 12_300_000)
+
+        // Unreadable top-level directory itself also returns nil.
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: containersDir.path)
+        XCTAssertNil(ContainerTools.allocatedBytes(at: containersDir.path))
+    }
+
     func testOffloadWritesVerifiedTarThenRemovesByAllNames() throws {
         let (cli, engine) = try orbstack()
         var savedNames: [String] = []
@@ -526,7 +575,7 @@ final class ContainerImagesTests: XCTestCase {
         cli.on(["image", "list", "--format", "json"], appleImageList)
         cli.on(["list", "--all", "--format", "json"], "[]")
         cli.on(["volume", "list", "--format", "json"], "[]")
-        let engine = try makeEngine(cli, executables: ["/opt/homebrew/bin/container"])
+        let engine = try makeEngine(cli, executables: ["/opt/homebrew/bin/container"], platform: .macOS)
         let report = engine.containerReport(now: now)
         XCTAssertEqual(report.engines.map(\.kind), [.apple])
         let hass = try XCTUnwrap(report.images.first { $0.references == ["ghcr.io/home-assistant/home-assistant:stable"] })
@@ -552,7 +601,7 @@ final class ContainerImagesTests: XCTestCase {
         try write(".colima/_lima/colima/diffdisk", bytes: 70_000)
         let cli = FakeCLI()
         cli.on(["system", "status"]) { _ in throw DisklesslyError.failure("container system status failed (exit 1): apiserver is not running") }
-        let engine = try makeEngine(cli, executables: ["/opt/homebrew/bin/container"])
+        let engine = try makeEngine(cli, executables: ["/opt/homebrew/bin/container"], platform: .macOS)
         let report = engine.containerReport(now: now)
         let byKind = Dictionary(uniqueKeysWithValues: report.engines.map { ($0.kind, $0) })
         XCTAssertEqual(byKind[.apple]?.status, .stopped)

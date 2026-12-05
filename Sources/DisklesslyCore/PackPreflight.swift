@@ -44,6 +44,55 @@ public enum AllocatedSize {
         }
         return total
     }
+
+    /// Sum of `st_blocks * 512` for regular files when the whole tree is readable; returns `nil`
+    /// if the root is missing or any directory/entry cannot be read due to permissions. Follows a
+    /// symlink at the root path, but does not follow symlinks inside the tree.
+    public static func readableTree(_ url: URL) -> UInt64? {
+        var total: UInt64 = 0
+        var pending: [(url: URL, isRoot: Bool)] = [(url, true)]
+        while let current = pending.popLast() {
+            var info = stat()
+            let rc = current.isRoot ? stat(current.url.path, &info) : lstat(current.url.path, &info)
+            if rc != 0 {
+                let code = errno
+                if current.isRoot || code == EACCES || code == EPERM { return nil }
+                continue
+            }
+            let kind = info.st_mode & S_IFMT
+            if kind == S_IFREG {
+                let blocks = info.st_blocks < 0 ? 0 : UInt64(info.st_blocks)
+                total += blocks * 512
+            } else if kind == S_IFDIR {
+                do {
+                    let names = try FileManager.default.contentsOfDirectory(atPath: current.url.path)
+                    for name in names {
+                        pending.append((current.url.appendingPathComponent(name), false))
+                    }
+                } catch {
+                    if !current.isRoot && isMissingEntryError(error) { continue }
+                    return nil
+                }
+            }
+        }
+        return total
+    }
+
+    private static func isMissingEntryError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain {
+            return ns.code == Int(ENOENT) || ns.code == Int(ENOTDIR)
+        }
+        if ns.domain == NSCocoaErrorDomain {
+            if ns.code == NSFileReadNoSuchFileError || ns.code == NSFileNoSuchFileError {
+                return true
+            }
+        }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingEntryError(underlying)
+        }
+        return false
+    }
 }
 
 public enum PackPreflight {

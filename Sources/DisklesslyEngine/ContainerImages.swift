@@ -45,11 +45,7 @@ public struct ContainerTools {
     }
 
     static func allocatedBytes(at path: String) -> UInt64? {
-        let fm = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: path, isDirectory: &isDirectory) else { return nil }
-        if isDirectory.boolValue && !fm.isReadableFile(atPath: path) { return nil }
-        return AllocatedSize.tree(URL(fileURLWithPath: path))
+        AllocatedSize.readableTree(URL(fileURLWithPath: path))
     }
 }
 
