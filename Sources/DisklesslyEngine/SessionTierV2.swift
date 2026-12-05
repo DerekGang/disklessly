@@ -4,7 +4,7 @@ import DisklesslyCore
 import DisklesslySessions
 
 enum SessionTierV2 {
-    static func apply(config: RuntimeConfig, backend: any StorageBackend, now: Date, cold: [SessionCandidate], skipped: [(String, String)], secrets: (any SecretStore)?, encrypt: Bool, isOpen: (String) -> Bool, beforeDelete: ((String) -> Void)?, afterIndexCommit: (() throws -> Void)?, referenced: @escaping (String, String) -> String? = { _, _ in nil }) throws -> SessionReport {
+    static func apply(config: RuntimeConfig, backend: any StorageBackend, now: Date, cold: [SessionCandidate], skipped: [(String, String)], secrets: (any SecretStore)?, encrypt: Bool, isOpen: (String) -> Bool, beforeDelete: ((String) -> Void)?, afterIndexCommit: (() throws -> Void)?, referenced: @escaping (String, String) -> String? = { _, _ in nil }, progress: ((SessionProgress) -> Void)? = nil) throws -> SessionReport {
         let lockURL = URL(fileURLWithPath: config.stateDir).appendingPathComponent("locks/sessions.lock")
         try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var lock = FileLock(path: lockURL.path)
@@ -71,6 +71,13 @@ enum SessionTierV2 {
         // unchanged) is settled against that segment instead of being uploaded again,
         // so no orphan copy is left behind.
         let described = try reuseStored(drafts, deviceId: device.deviceId, database: database, backend: backend, config: config, secrets: store, isOpen: isOpen, beforeDelete: beforeDelete, referenced: referenced, retext: retext, kept: &kept, archived: &archived)
+        // Progress denominator is the sessions that reached the pack/settle stage; earlier read/digest failures are
+        // already in extraSkipped. The CLI renders this only on a TTY (#96).
+        let progressTotal = described.count
+        let progressTotalBytes = described.reduce(Int64(0)) { $0 + $1.member.size }
+        var progressProcessed = 0
+        var progressBytes: Int64 = 0
+        progress?(SessionProgress(processed: 0, total: progressTotal, bytesProcessed: 0, totalBytes: progressTotalBytes))
         let groups = pack(described, deviceId: device.deviceId, config: config, encrypted: key != nil)
         var segments: [String] = []
         for group in groups {
@@ -101,8 +108,12 @@ enum SessionTierV2 {
                 } else {
                     archived.append(archivedItem(member))
                 }
+                progressProcessed += 1
+                progressBytes += member.size
+                progress?(SessionProgress(processed: progressProcessed, total: progressTotal, bytesProcessed: progressBytes, totalBytes: progressTotalBytes))
             }
         }
+        progress?(SessionProgress(processed: progressTotal, total: progressTotal, bytesProcessed: progressTotalBytes, totalBytes: progressTotalBytes))
         // Original size of what this run archived, so a member kept local is not counted.
         let uploadedBytes = archived.reduce(Int64(0)) { $0 + $1.bytes }
         return SessionReport(cold: cold.map(\.path), skipped: extraSkipped, applied: true, keptLocal: kept, segments: segments, archived: archived, uploadedBytes: uploadedBytes)

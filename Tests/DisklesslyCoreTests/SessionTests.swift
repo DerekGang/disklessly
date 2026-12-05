@@ -94,6 +94,39 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(try SessionArchive.search(config: config, query: "blender").isEmpty)
     }
 
+    func testTierSortSizeOrdersLargestColdSessionFirst() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let sessions = home.appendingPathComponent(".pi/agent/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let now = Date()
+        let old = now.addingTimeInterval(-(30 * 24 * 60 * 60))
+        // Three cold transcripts with distinct sizes; names are not size-ordered on disk.
+        let small = sessions.appendingPathComponent("aaa-small.jsonl")
+        let large = sessions.appendingPathComponent("zzz-large.jsonl")
+        let medium = sessions.appendingPathComponent("mmm-medium.jsonl")
+        try Data(repeating: 0x61, count: 100).write(to: small)
+        try Data(repeating: 0x62, count: 9_000).write(to: large)
+        try Data(repeating: 0x63, count: 5_000).write(to: medium)
+        for url in [small, large, medium] {
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        var config = RuntimeConfig(repoPath: root.appendingPathComponent("repo").path, cacheDir: root.appendingPathComponent("cache").path, stateDir: root.appendingPathComponent("state").path, mountRoot: root.appendingPathComponent("mnt").path, stubDir: root.appendingPathComponent("apps").path)
+        config.sessionRoots = [SessionRoot(tool: "pi", directory: sessions.path)]
+        config.sessionColdDays = 14
+        let backend = try LocalFolderBackend(root: URL(fileURLWithPath: config.repoPath))
+
+        let ageOrder = try SessionArchive.tier(config: config, backend: backend, now: now, apply: false, isOpen: { _ in false }, sort: .age)
+        // All share the same mtime; the path tie-break gives lexicographic order.
+        XCTAssertEqual(ageOrder.cold.map { ($0 as NSString).lastPathComponent },
+                       ["aaa-small.jsonl", "mmm-medium.jsonl", "zzz-large.jsonl"])
+
+        let sizeOrder = try SessionArchive.tier(config: config, backend: backend, now: now, apply: false, isOpen: { _ in false }, sort: .size)
+        XCTAssertEqual(sizeOrder.cold.map { ($0 as NSString).lastPathComponent },
+                       ["zzz-large.jsonl", "mmm-medium.jsonl", "aaa-small.jsonl"])
+    }
+
     func testHomeEnvironmentControlsSessionDiscovery() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
