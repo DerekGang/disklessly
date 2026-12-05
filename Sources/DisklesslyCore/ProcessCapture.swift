@@ -139,7 +139,9 @@ public enum ProcessCapture {
                 // The direct child has exited (or was never observed) but a descendant still holds the output pipes
                 // (and, on Linux, Foundation's exit socket). Tear down the whole spawned group so the orphan cannot
                 // outlive the capture and keep `Process.isRunning` true; the observed direct-child status is retained.
-                signalProcessGroup(process.processIdentifier, SIGKILL)
+                // At this point processDone is true and Foundation has (or is about to) reap the direct child, so the
+                // group kill must NOT fall back to signalling the recycled direct pid (s546126 review on #91).
+                signalProcessGroup(process.processIdentifier, SIGKILL, fallbackToDirectPid: false)
                 closeOpenPipes(&drains)
                 break
             }
@@ -151,7 +153,8 @@ public enum ProcessCapture {
                 terminationDeadline = now + terminationGrace
                 // Signal the whole group: `/bin/sh -c "sleep 30"` on Linux dash forks `sleep` instead of exec'ing it,
                 // and that descendant inherits the pipes and Foundation's exit socket. Signalling only the direct child
-                // leaves the orphan alive and the Foundation completion path stalled.
+                // leaves the orphan alive and the Foundation completion path stalled. The direct child is still known
+                // not-done here, so a direct-pid fallback is safe.
                 signalProcessGroup(process.processIdentifier, SIGTERM)
                 continue
             }
@@ -194,17 +197,19 @@ public enum ProcessCapture {
     }
 
     /// Signals the spawned process group (`kill(-pid, sig)`), which Foundation creates with pgid == child pid on
-    /// both Darwin and Linux and which descendants inherit. Falls back to signalling the direct child alone if the
-    /// group no longer exists or the group kill is rejected. Never signals the caller's own group.
-    private static func signalProcessGroup(_ pid: pid_t, _ signal: Int32) {
+    /// both Darwin and Linux and which descendants inherit. Falls back to signalling the direct child alone only when
+    /// `fallbackToDirectPid` is true (the child is still known to be running at the call site). Never signals the
+    /// caller's own group, and never sends a direct-pid signal after the direct child has exited and been reaped:
+    /// that pid may already be recycled by an unrelated process (s546126 review on #91).
+    private static func signalProcessGroup(_ pid: pid_t, _ signal: Int32, fallbackToDirectPid: Bool = true) {
+        // A pid of 1 (init/launchd) or our own process group id must never be negated into a group kill.
+        guard pid > 1, pid != getpgrp() else { return }
         if kill(-pid, signal) == 0 { return }
-        if errno == ESRCH {
-            // Group already gone; the direct child may still be a zombie or the pid may be reused — a direct signal
-            // is the best-effort fallback and matches the pre-group behaviour.
-            _ = kill(pid, signal)
-        } else {
-            _ = kill(pid, signal)
-        }
+        guard fallbackToDirectPid else { return }
+        // The group no longer exists (e.g. a pipe-holding descendant detached into its own session): the direct child
+        // is still alive at the call sites that opt into the fallback, so a direct signal is the best-effort cleanup
+        // matching the pre-group behaviour.
+        _ = kill(pid, signal)
     }
 
     /// Status to report: prefer the direct-child exit observed via `waitid(WNOWAIT)` (available even when Foundation’s

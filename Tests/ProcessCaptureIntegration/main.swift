@@ -19,7 +19,9 @@ private func makeProcess(_ script: String) -> Process {
     return process
 }
 
-let large = makeProcess("yes o 2>/dev/null | head -c 1048576; yes e 2>/dev/null | head -c 1048576 >&2")
+// The two producers run concurrently in background subshells so both pipes receive data at once (a sequential `;`
+// would finish stdout before starting stderr and miss simultaneous back-pressure).
+let large = makeProcess("(yes o 2>/dev/null | head -c 1048576) & (yes e 2>/dev/null | head -c 1048576 >&2) & wait")
 let startedLarge = Date()
 let largeResult = try ProcessCapture.run(large, timeout: 10)
 let largeSeconds = Date().timeIntervalSince(startedLarge)

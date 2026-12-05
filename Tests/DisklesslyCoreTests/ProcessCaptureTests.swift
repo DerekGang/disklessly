@@ -7,11 +7,12 @@ final class ProcessCaptureTests: XCTestCase {
     func testDrainsLargeStdoutAndStderrConcurrently() throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        // Silence the producers' stderr: when `head -c` stops early, GNU coreutils
-        // `yes` can race SIGPIPE and print "yes: standard output: Broken pipe"
-        // (34 bytes per producer) into the very stream this assertion measures,
-        // making the exact-count check flaky under load on Linux.
-        process.arguments = ["-c", "yes o 2>/dev/null | head -c 1048576; yes e 2>/dev/null | head -c 1048576 >&2"]
+        // The two producers run concurrently in background subshells (s546126 P2 on #91): a sequential `;` pipeline
+        // finishes the stdout producer before starting the stderr one and never exercises simultaneous back-pressure
+        // on both pipes. Silence the producers' stderr: when `head -c` stops early, GNU coreutils `yes` can race
+        // SIGPIPE and print "yes: standard output: Broken pipe" (34 bytes per producer) into the very stream this
+        // assertion measures, making the exact-count check flaky under load on Linux.
+        process.arguments = ["-c", "(yes o 2>/dev/null | head -c 1048576) & (yes e 2>/dev/null | head -c 1048576 >&2) & wait"]
 
         let result = try ProcessCapture.run(process, timeout: 10)
 
