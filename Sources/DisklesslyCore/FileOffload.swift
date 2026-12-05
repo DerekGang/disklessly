@@ -327,6 +327,7 @@ public enum OffloadedFileRegistry {
         }
 
         let search = managedDiscoveryRoots(records: records, roots: roots)
+        let coveredRoots = search.roots + search.absentRoots
         let candidates = placeholderPathsByID(roots: search.roots)
         let complete = search.complete && candidates.complete
         var moves: [String: String] = [:]
@@ -359,20 +360,25 @@ public enum OffloadedFileRegistry {
                         incomplete[record.id] = false
                         live.append(record)
                     case .linked:
-                        if complete, isCovered(record.placeholderPath, by: search.roots) {
+                        // Only the private ledger hard link remains on this volume
+                        // (nlink <= 1), so the original inode has no visible links
+                        // left anywhere. Once bounded discovery completes without
+                        // errors and finds no copy, prune regardless of whether the
+                        // original path is inside a scanned root.
+                        if complete {
                             missingIDs.insert(record.id)
                         } else {
                             record.discoveryDeferredUntil = now.addingTimeInterval(discoveryRetryDelay)
-                            record.discoveryIncomplete = !complete || !isCovered(record.placeholderPath, by: search.roots)
+                            record.discoveryIncomplete = true
                             deferred[record.id] = record.discoveryDeferredUntil
-                            incomplete[record.id] = !complete || !isCovered(record.placeholderPath, by: search.roots)
+                            incomplete[record.id] = true
                             live.append(record)
                         }
                     case .absent:
                         // A legacy record created before link fences existed has no
                         // cheap proof of deletion. Only a complete, covered scan may
                         // prune it.
-                        if complete, isCovered(record.placeholderPath, by: search.roots) {
+                        if complete, isCovered(record.placeholderPath, by: coveredRoots) {
                             missingIDs.insert(record.id)
                         } else {
                             record.discoveryDeferredUntil = now.addingTimeInterval(discoveryRetryDelay)
@@ -496,27 +502,48 @@ public enum OffloadedFileRegistry {
         }
 
         var ledgerInfo = stat()
+        let ledgerExists: Bool
         if lstat(ledger.path, &ledgerInfo) == 0 {
-            guard ledgerInfo.st_mode & S_IFMT == S_IFREG,
-                  ledgerInfo.st_dev == sourceInfo.st_dev,
-                  ledgerInfo.st_ino == sourceInfo.st_ino else { return false }
-            return true
+            guard ledgerInfo.st_mode & S_IFMT == S_IFREG else { return false }
+            if ledgerInfo.st_dev == sourceInfo.st_dev, ledgerInfo.st_ino == sourceInfo.st_ino {
+                return true
+            }
+            ledgerExists = true
+        } else {
+            guard errno == ENOENT || errno == ENOTDIR else { return false }
+            ledgerExists = false
         }
-        guard errno == ENOENT || errno == ENOTDIR else { return false }
 
+        let dir = ledger.deletingLastPathComponent()
         do {
-            try FileManager.default.createDirectory(at: ledger.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
             return false
         }
-        if link(source.path, ledger.path) == 0 { return true }
-        if errno == EEXIST, lstat(ledger.path, &ledgerInfo) == 0,
-           ledgerInfo.st_mode & S_IFMT == S_IFREG,
-           ledgerInfo.st_dev == sourceInfo.st_dev,
-           ledgerInfo.st_ino == sourceInfo.st_ino {
-            return true
+        if !ledgerExists {
+            if link(source.path, ledger.path) == 0 { return true }
+            guard errno == EEXIST else { return false }
+            guard lstat(ledger.path, &ledgerInfo) == 0, ledgerInfo.st_mode & S_IFMT == S_IFREG else { return false }
+            if ledgerInfo.st_dev == sourceInfo.st_dev, ledgerInfo.st_ino == sourceInfo.st_ino {
+                return true
+            }
         }
-        return false
+
+        // The existing ledger points to a different inode (e.g. placeholder was copied
+        // or restored onto a new inode). Atomically replace it with a sibling hard link
+        // + rename so the fence tracks the live placeholder inode.
+        let temp = dir.appendingPathComponent(".\(id).\(UUID().uuidString).tmp")
+        guard link(source.path, temp.path) == 0 else {
+            if errno == EXDEV, ledgerInfo.st_nlink <= 1 {
+                _ = unlink(ledger.path)
+            }
+            return false
+        }
+        guard rename(temp.path, ledger.path) == 0 else {
+            _ = unlink(temp.path)
+            return false
+        }
+        return true
     }
 
     public static func removeLedgerLink(stateDir: String, id: String) {
@@ -526,6 +553,7 @@ public enum OffloadedFileRegistry {
 
     struct DiscoveryRoots {
         var roots: [String]
+        var absentRoots: [String] = []
         var complete: Bool
     }
 
@@ -535,16 +563,22 @@ public enum OffloadedFileRegistry {
     /// roots of records we already know. This avoids a recursive walk of the home tree.
     static func managedDiscoveryRoots(records: [OffloadedFileRecord], roots: [String]) -> DiscoveryRoots {
         var result = Set<String>()
+        var absent = Set<String>()
         var complete = true
 
         func addDirectory(_ url: URL) {
+            let standardized = URL(fileURLWithPath: url.path).standardizedFileURL.path
             var info = stat()
-            guard lstat(url.path, &info) == 0 else {
-                if errno != ENOENT && errno != ENOTDIR { complete = false }
+            guard lstat(standardized, &info) == 0 else {
+                if errno == ENOENT || errno == ENOTDIR {
+                    absent.insert(standardized)
+                } else {
+                    complete = false
+                }
                 return
             }
             guard info.st_mode & S_IFMT == S_IFDIR else { return }
-            result.insert(URL(fileURLWithPath: url.path).standardizedFileURL.path)
+            result.insert(standardized)
         }
 
         if roots.isEmpty {
@@ -563,7 +597,8 @@ public enum OffloadedFileRegistry {
                     let prefix = home.path.hasSuffix("/") ? home.path : home.path + "/"
                     guard path.hasPrefix(prefix), path != home.path else { continue }
                     let rest = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: true)
-                    guard let top = rest.first.map(String.init),
+                    guard rest.count >= 2,
+                          let top = rest.first.map(String.init),
                           !top.hasPrefix("."),
                           !FileOffloadPolicy.skippedHomeChildren.contains(top),
                           !FileOffloadPolicy.skipsFolder(name: top) else { continue }
@@ -571,7 +606,7 @@ public enum OffloadedFileRegistry {
                 }
             }
         }
-        return DiscoveryRoots(roots: result.sorted(), complete: complete)
+        return DiscoveryRoots(roots: result.sorted(), absentRoots: absent.sorted(), complete: complete)
     }
 
     private struct PlaceholderDiscovery {

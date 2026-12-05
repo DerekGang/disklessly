@@ -352,6 +352,7 @@ final class FileOffloadTests: XCTestCase {
         XCTAssertNotNil(first.discoveryDeferredUntil)
 
         let candidate = home.appendingPathComponent("Documents/deferred-copy.mov.disklessly")
+        try FileManager.default.createDirectory(at: candidate.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: ledger, to: candidate)
         XCTAssertEqual(engine.offloadedFileCount(), 1)
         let cached = try XCTUnwrap(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).first)
@@ -409,9 +410,87 @@ final class FileOffloadTests: XCTestCase {
             to: home.appendingPathComponent("Downloads/bad.disklessly")
         )
 
-        XCTAssertEqual(engine.offloadedFileCount(), 0)
-        XCTAssertEqual(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).count, 1,
+        XCTAssertEqual(engine.offloadedFileCount(), 1,
+                       "an incomplete scan retains the unverified record as live")
+        let records = OffloadedFileRegistry.load(stateDir: engine.config.stateDir)
+        XCTAssertEqual(records.count, 1,
                        "a scan that could not inspect every candidate must not prune the record")
+        XCTAssertEqual(records.first?.discoveryIncomplete, true)
+    }
+
+    func testDeletedPlaceholdersInHomeDotFolderAndDeletedCustomFolderArePruned() throws {
+        let engine = try engine()
+
+        // 1. Top-level file directly in home (~/)
+        let homeFile = try write("top-level.mov", bytes: 20_000)
+        let homeOffload = try engine.offloadFile(homeFile.path)
+        try FileManager.default.removeItem(atPath: homeOffload.placeholderPath)
+        XCTAssertEqual(engine.offloadedFileCount(), 0)
+        XCTAssertTrue(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: OffloadedFileRegistry.ledgerURL(stateDir: engine.config.stateDir, id: homeOffload.placeholder.id).path))
+
+        // 2. Dot-prefixed folder under home (~/.local)
+        let dotFile = try write(".local/hidden.mov", bytes: 20_000)
+        let dotOffload = try engine.offloadFile(dotFile.path)
+        try FileManager.default.removeItem(atPath: dotOffload.placeholderPath)
+        XCTAssertEqual(engine.offloadedFileCount(), 0)
+        XCTAssertTrue(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: OffloadedFileRegistry.ledgerURL(stateDir: engine.config.stateDir, id: dotOffload.placeholder.id).path))
+
+        // 3. Deleted custom top-level folder (~/Work)
+        let workFile = try write("Work/project.mov", bytes: 20_000)
+        let workOffload = try engine.offloadFile(workFile.path)
+        try FileManager.default.removeItem(at: home.appendingPathComponent("Work"))
+        XCTAssertEqual(engine.offloadedFileCount(), 0)
+        XCTAssertTrue(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: OffloadedFileRegistry.ledgerURL(stateDir: engine.config.stateDir, id: workOffload.placeholder.id).path))
+
+        // 4. Legacy record (no ledger link) in a deleted custom top-level folder (~/WorkLegacy)
+        let legacyFile = try write("WorkLegacy/old.mov", bytes: 20_000)
+        let legacyOffload = try engine.offloadFile(legacyFile.path)
+        OffloadedFileRegistry.removeLedgerLink(stateDir: engine.config.stateDir, id: legacyOffload.placeholder.id)
+        try FileManager.default.removeItem(at: home.appendingPathComponent("WorkLegacy"))
+        XCTAssertEqual(engine.offloadedFileCount(), 0)
+        XCTAssertTrue(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).isEmpty)
+    }
+
+    func testCopiedPlaceholderRefreshesLedgerLinkAndSurvivesMoveToUnscannedFolder() throws {
+        let engine = try engine()
+        let original = try write("Downloads/copied.mov", bytes: 50_000)
+        let result = try engine.offloadFile(original.path)
+        let placeholder = URL(fileURLWithPath: result.placeholderPath)
+        let ledger = OffloadedFileRegistry.ledgerURL(stateDir: engine.config.stateDir, id: result.placeholder.id)
+
+        // Copy placeholder to a new inode in another scanned folder and delete the original inode.
+        let copied = home.appendingPathComponent("Documents/copied-new-inode.mov.disklessly")
+        try FileManager.default.createDirectory(at: copied.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: placeholder, to: copied)
+        try FileManager.default.removeItem(at: placeholder)
+
+        XCTAssertEqual(engine.offloadedFileCount(), 1)
+        let updated = try XCTUnwrap(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).first)
+        XCTAssertEqual(updated.placeholderPath, copied.path)
+
+        var copiedInfo = stat()
+        var ledgerInfo = stat()
+        XCTAssertEqual(lstat(copied.path, &copiedInfo), 0)
+        XCTAssertEqual(lstat(ledger.path, &ledgerInfo), 0)
+        XCTAssertEqual(ledgerInfo.st_dev, copiedInfo.st_dev)
+        XCTAssertEqual(ledgerInfo.st_ino, copiedInfo.st_ino, "ledger link must be atomically repointed to the new inode")
+        XCTAssertEqual(ledgerInfo.st_nlink, 2)
+
+        // Moving the copied placeholder into an unscanned custom folder must keep it live.
+        let movedToWork = home.appendingPathComponent("Work/copied-new-inode.mov.disklessly")
+        try FileManager.default.createDirectory(at: movedToWork.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: copied, to: movedToWork)
+        XCTAssertEqual(engine.offloadedFileCount(), 1, "refreshed ledger link must prevent false pruning after move")
+        XCTAssertEqual(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).count, 1)
+
+        // Deleting it afterwards prunes the record and removes the ledger link.
+        try FileManager.default.removeItem(at: movedToWork)
+        XCTAssertEqual(engine.offloadedFileCount(), 0)
+        XCTAssertTrue(OffloadedFileRegistry.load(stateDir: engine.config.stateDir).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ledger.path))
     }
 
     func testTrashRefusesLibraryStandardFoldersAndOpenFolders() throws {
