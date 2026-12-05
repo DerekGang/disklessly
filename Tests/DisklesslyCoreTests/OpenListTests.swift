@@ -96,6 +96,30 @@ final class OpenListTests: XCTestCase {
         XCTAssertEqual(transport.removeCount, 0)
     }
 
+    func testUploadNonJSONErrorResponseIsClassifiedAsBackendError() throws {
+        // #86 review P1: a reverse proxy error page (plain text/HTML/empty) instead of the AList JSON envelope must
+        // surface as DisklesslyError.backend (exit code 4) carrying the HTTP status, not a raw Cocoa JSON error
+        // (exit code 1) that callers cannot classify.
+        let transport = StatefulOpenListHTTP()
+        transport.object = Data("OLD-REMOTE-CONTENT".utf8)
+        transport.uploadResponse = HTTPResponse(status: 502, headers: ["Content-Type": "text/plain"], body: Data("Bad Gateway".utf8))
+        let backend = try openListBackend(transport)
+
+        XCTAssertThrowsError(try backend.put("folder/object.bin", data: Data("NEW-UPLOAD-CONTENT".utf8))) { error in
+            guard let backendError = error as? DisklesslyError else {
+                return XCTFail("expected DisklesslyError, got \(type(of: error)): \(error)")
+            }
+            XCTAssertEqual(backendError.exitCode, 4)
+            XCTAssertTrue(backendError.localizedDescription.contains("invalid JSON"), backendError.localizedDescription)
+            XCTAssertTrue(backendError.localizedDescription.contains("502"), backendError.localizedDescription)
+        }
+        // The failed upload must not touch the existing remote object or trigger verification/removal.
+        XCTAssertEqual(transport.object, Data("OLD-REMOTE-CONTENT".utf8))
+        XCTAssertEqual(transport.putCount, 1)
+        XCTAssertEqual(transport.metadataGetCount, 0)
+        XCTAssertEqual(transport.removeCount, 0)
+    }
+
     func testUploadHashMismatchDoesNotDeletePreviousObject() throws {
         let transport = StatefulOpenListHTTP()
         transport.object = Data("OLD-REMOTE-CONTENT".utf8)
