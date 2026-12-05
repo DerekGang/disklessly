@@ -59,10 +59,19 @@ final class VerificationCacheTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: cache), Data("restore-image-bytes-v1".utf8))
     }
 
-    func testInspectUsesFingerprintWhenUnchanged() throws {
+    func testInspectHashesUnchangedDestinationAndReusesInspectedFingerprint() throws {
         let world = try RestoreWorld()
         defer { world.cleanup() }
         try world.launch(wait: true)
+        XCTAssertEqual(world.outcomeName, "restoredOut", world.debugDump())
+        XCTAssertEqual(world.trace.treeHashed.filter { $0 == world.dest.path }.count, 1, world.debugDump())
+
+        world.arm("inspected", "afterJournal")
+        XCTAssertThrowsError(try world.launch(wait: true))
+        world.disarm()
+        XCTAssertEqual(world.bundleID(at: world.dest), world.bundleID, world.debugDump())
+        world.trace.treeHashed.removeAll()
+        try world.assertTerminalStub()
         XCTAssertEqual(world.outcomeName, "restoredOut", world.debugDump())
         XCTAssertEqual(world.trace.treeHashed.filter { $0 == world.dest.path }.count, 0, world.debugDump())
 
