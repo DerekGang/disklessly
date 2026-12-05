@@ -58,11 +58,24 @@ extension DisklesslyEngine {
         )
     }
 
+    /// Number of directory entries (hard links) for the regular file at `path`, or nil when it cannot be stat'd or
+    /// is not a regular file. A count above 1 means removing this one name leaves the data reachable through the
+    /// other links, so offloading frees no space and a later fetch breaks the link (#94).
+    public static func regularFileLinkCount(_ path: String) -> Int? {
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Int(info.st_nlink)
+    }
+
     /// Moves a file or folder into the repo and leaves `Name.disklessly` in its place.
     /// The original is deleted only after the repo object reads back with the same SHA-256.
-    public func offloadFile(_ path: String, progress: (String) -> Void = { _ in }, onBytes: (UInt64, UInt64) -> Void = { _, _ in }) throws -> FileOffloadResult {
+    /// `forceHardLinks` bypasses the hard-link safety refusal for a regular file with multiple names (#94).
+    public func offloadFile(_ path: String, progress: (String) -> Void = { _ in }, onBytes: (UInt64, UInt64) -> Void = { _, _ in }, forceHardLinks: Bool = false) throws -> FileOffloadResult {
         let source = URL(fileURLWithPath: path).standardizedFileURL
         if let why = fileOffloadRefusal(source.path) { throw DisklesslyError.usage("\(source.path) \(why)") }
+        if !forceHardLinks, let linkCount = Self.regularFileLinkCount(source.path), linkCount > 1 {
+            throw DisklesslyError.usage("\(source.path) has \(linkCount) hard links; offloading removes only this name, frees no space while the other links keep the data, and fetch would break the link. Re-run with --force to offload anyway")
+        }
         let isFolder = (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         let kind: FilePlaceholder.Kind = isFolder ? .folder : .file
         let placeholderURL = FilePlaceholder.placeholderURL(for: source)

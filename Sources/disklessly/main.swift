@@ -37,7 +37,7 @@ Bring an app back
 
 Large files and folders
   files [--min-size SIZE] [--min-idle-days N] [--limit N]   large items in your home folder not opened lately
-  offload PATH...                 move a file or folder into the repo; leaves PATH.disklessly in its place
+  offload [--force] PATH...      move a file or folder into the repo; leaves PATH.disklessly in its place; --force offloads multi-link files despite the hard-link warning
   fetch PLACEHOLDER...            bring back the file or folder of a .disklessly placeholder
 
 Hidden usage (what cleaners miss)
@@ -108,7 +108,7 @@ Usage: disklessly [--json] [--config PATH] [--state-dir PATH] <command> [options
 
 Large files and folders
   files [--min-size SIZE] [--min-idle-days N] [--limit N]   large items in your home folder not opened lately
-  offload PATH...                 move a file or folder into the repo; leaves PATH.disklessly in its place
+  offload [--force] PATH...      move a file or folder into the repo; leaves PATH.disklessly in its place; --force offloads multi-link files despite the hard-link warning
   fetch PLACEHOLDER...            bring back the file or folder of a .disklessly placeholder
   reconcile [offload-model ID | delete-model ID [--yes]]   AI model folders with last use and in-use state
 
@@ -556,10 +556,14 @@ do {
             print("Offload one with: disklessly offload PATH")
         }
     case "offload":
-        guard !args.isEmpty, !args.contains(where: { $0.hasPrefix("--") }) else { throw DisklesslyError.usage("usage: disklessly offload PATH...") }
+        // --force overrides the hard-link safety refusal (#94): a multi-link file is offloaded even though the other
+        // names keep the data and the round trip breaks the link.
+        let forceHardLinks = args.contains("--force")
+        let paths = args.filter { !$0.hasPrefix("--") }
+        guard !paths.isEmpty else { throw DisklesslyError.usage("usage: disklessly offload [--force] PATH...") }
         var results: [[String: Any]] = []
-        for path in args {
-            let result = try engine.offloadFile(path)
+        for path in paths {
+            let result = try engine.offloadFile(path, forceHardLinks: forceHardLinks)
             for warning in result.warnings { fputs("disklessly: \(warning)\n", stderr) }
             results.append(result.jsonObject())
             if !json { print("Offloaded \(result.placeholder.name) (\(sizeText(result.placeholder.size))) -> \(result.placeholderPath)") }
