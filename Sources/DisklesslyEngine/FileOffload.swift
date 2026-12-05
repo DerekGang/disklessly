@@ -26,8 +26,15 @@ extension DisklesslyEngine {
     /// Paths an offload never touches: the repo, cache and state folders.
     var protectedPaths: [String] { [config.repoPath, config.cacheDir, config.stateDir, config.mountRoot].filter { !$0.isEmpty } }
 
-    /// Why `path` cannot be offloaded right now, or nil. The page and the CLI both ask this.
+    /// Why `path` cannot be offloaded right now, or nil. The page and the CLI preflight both ask this; it includes
+    /// the multi-hard-link safety refusal (#94) so Web/Mac UI callers warn before starting an offload. The CLI's
+    /// explicit `--force` goes through `fileOffloadRefusal(_:allowHardLinks:)` to bypass only that check.
     public func fileOffloadRefusal(_ path: String) -> String? {
+        fileOffloadRefusal(path, allowHardLinks: false)
+    }
+
+    /// Full refusal evaluation; `allowHardLinks` skips the #94 hard-link guard for the CLI `--force` path.
+    func fileOffloadRefusal(_ path: String, allowHardLinks: Bool) -> String? {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         var info = stat()
         guard lstat(url.path, &info) == 0 else { return "does not exist" }
@@ -35,7 +42,15 @@ extension DisklesslyEngine {
         if (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true { return "is in iCloud Drive, which already offloads it" }
         let kind = info.st_mode & S_IFMT
         guard kind == S_IFREG || kind == S_IFDIR || kind == S_IFLNK else { return "is not a regular file or folder" }
-        return FileOffloadPolicy.refusal(path: url.path, home: homeDirectory, protected: protectedPaths, isDirectory: kind == S_IFDIR, isSymlink: kind == S_IFLNK)
+        if let policyWhy = FileOffloadPolicy.refusal(path: url.path, home: homeDirectory, protected: protectedPaths, isDirectory: kind == S_IFDIR, isSymlink: kind == S_IFLNK) {
+            return policyWhy
+        }
+        // #94: a regular file with another directory entry keeps its data after this name is removed, so offloading
+        // frees no space and a later fetch breaks the link. Surfaced here so Web/Mac preflight sees it too.
+        if !allowHardLinks, kind == S_IFREG, Int(info.st_nlink) > 1 {
+            return "has \(info.st_nlink) hard links; offloading removes only this name, frees no space while the other links keep the data, and fetch would break the link. Re-run with --force to offload anyway"
+        }
+        return nil
     }
 
     /// Why `path` cannot be moved to the Trash right now, or nil.
@@ -72,10 +87,7 @@ extension DisklesslyEngine {
     /// `forceHardLinks` bypasses the hard-link safety refusal for a regular file with multiple names (#94).
     public func offloadFile(_ path: String, progress: (String) -> Void = { _ in }, onBytes: (UInt64, UInt64) -> Void = { _, _ in }, forceHardLinks: Bool = false) throws -> FileOffloadResult {
         let source = URL(fileURLWithPath: path).standardizedFileURL
-        if let why = fileOffloadRefusal(source.path) { throw DisklesslyError.usage("\(source.path) \(why)") }
-        if !forceHardLinks, let linkCount = Self.regularFileLinkCount(source.path), linkCount > 1 {
-            throw DisklesslyError.usage("\(source.path) has \(linkCount) hard links; offloading removes only this name, frees no space while the other links keep the data, and fetch would break the link. Re-run with --force to offload anyway")
-        }
+        if let why = fileOffloadRefusal(source.path, allowHardLinks: forceHardLinks) { throw DisklesslyError.usage("\(source.path) \(why)") }
         let isFolder = (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         let kind: FilePlaceholder.Kind = isFolder ? .folder : .file
         let placeholderURL = FilePlaceholder.placeholderURL(for: source)

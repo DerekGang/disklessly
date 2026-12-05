@@ -556,10 +556,19 @@ do {
             print("Offload one with: disklessly offload PATH")
         }
     case "offload":
-        // --force overrides the hard-link safety refusal (#94): a multi-link file is offloaded even though the other
-        // names keep the data and the round trip breaks the link.
-        let forceHardLinks = args.contains("--force")
-        let paths = args.filter { !$0.hasPrefix("--") }
+        // #94: --force overrides the hard-link safety refusal for a multi-link file. Every other --flag is a usage
+        // error (the previous filter silently dropped unknown options and still offloaded the paths); `--` ends
+        // option parsing so a file whose name starts with `--` can be passed.
+        var forceHardLinks = false
+        var paths: [String] = []
+        var optionsEnded = false
+        for arg in args {
+            if optionsEnded { paths.append(arg); continue }
+            if arg == "--" { optionsEnded = true; continue }
+            if arg == "--force" { forceHardLinks = true; continue }
+            if arg.hasPrefix("--") { throw DisklesslyError.usage("unknown option: \(arg)") }
+            paths.append(arg)
+        }
         guard !paths.isEmpty else { throw DisklesslyError.usage("usage: disklessly offload [--force] PATH...") }
         var results: [[String: Any]] = []
         for path in paths {

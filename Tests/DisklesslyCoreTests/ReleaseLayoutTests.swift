@@ -98,6 +98,25 @@ final class ReleaseLayoutTests: XCTestCase {
         }
     }
 
+    // #95 review P1: `offload` must reject unknown --flags instead of silently filtering them and offloading paths.
+    func testOffloadRejectsUnknownFlagsAndAcceptsForce() throws {
+        let binary = try cliBinary()
+        for arguments in [
+            ["offload", "--dry-run", root.appendingPathComponent("f.bin").path],
+            ["offload", "--forse", root.appendingPathComponent("f.bin").path],
+            ["offload", "--bogus"],
+        ] {
+            let result = try run(binary, arguments)
+            XCTAssertEqual(result.status, 2, "\(arguments): expected usage exit 2, got \(result.status): \(result.out)\(result.err)")
+            XCTAssertTrue(result.err.contains("unknown option"), "\(arguments): \(result.err)")
+        }
+        // --force alone with no paths is the usage line, not an unknown-option error.
+        let noPaths = try run(binary, ["offload", "--force"])
+        XCTAssertEqual(noPaths.status, 2, noPaths.out + noPaths.err)
+        XCTAssertTrue(noPaths.err.contains("usage: disklessly offload"), noPaths.err)
+        XCTAssertFalse(noPaths.err.contains("unknown option"), noPaths.err)
+    }
+
     func testVersionJsonHasBuildMetadata() throws {
         let result = try run(try cliBinary(), ["version", "--json"])
         XCTAssertEqual(result.status, 0)
