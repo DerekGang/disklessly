@@ -1,4 +1,5 @@
 import XCTest
+import Dispatch
 @testable import DisklesslyCore
 @testable import DisklesslyEngine
 
@@ -97,6 +98,240 @@ final class LifecycleTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
+    func testEvictWaitsForLaunchStyleAppLock() throws {
+        let engine = try makeEngine()
+        let m = manifest("launching")
+        let file = try cache(engine, "launching")
+        let lockURL = URL(fileURLWithPath: engine.config.stateDir).appendingPathComponent("locks/app/\(m.bundleId).lock")
+        try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var launchLock = FileLock(path: lockURL.path)
+        XCTAssertTrue(try launchLock.tryLock())
+        defer { launchLock.unlock() }
+
+        let finished = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            started.signal()
+            _ = try? engine.evict(m, force: true)
+            finished.signal()
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(finished.wait(timeout: .now() + 0.2), .timedOut)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "evict must not unlink a launch-prefetched image")
+
+        launchLock.unlock()
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testEvictRefusesWhileMountLeaseIsHeld() throws {
+        let engine = try makeEngine()
+        let m = manifest("leased-evict")
+        let file = try cache(engine, "leased-evict")
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        XCTAssertThrowsError(try engine.evict(m, force: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+
+        lease.release()
+        try engine.evict(m, force: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testPrefetchKeepsAppLockUntilItReturns() throws {
+        var engine = try makeEngine()
+        let bytes = Data("prefetched-image".utf8)
+        let image = ImageManifest.Image(
+            file: "images/prefetching.dmg",
+            format: "ULMO",
+            sha256: SHA256Digest.hex(bytes),
+            size: UInt64(bytes.count),
+            volumeName: "prefetching",
+            appPathInVolume: "prefetching.app"
+        )
+        let m = ImageManifest(
+            bundleId: "com.example.prefetching",
+            name: "prefetching",
+            version: "1",
+            image: image,
+            app: .init(originalPath: "/Applications/prefetching.app", executable: "prefetching", documentTypes: [], urlTypes: []),
+            mode: .mount,
+            imageId: "prefetching"
+        )
+        let file = URL(fileURLWithPath: engine.config.cacheDir).appendingPathComponent("images/prefetching.dmg")
+        try bytes.write(to: file)
+
+        let hashing = DispatchSemaphore(value: 0)
+        let resumeHash = DispatchSemaphore(value: 0)
+        engine.hasherOverride = { url in
+            hashing.signal()
+            resumeHash.wait()
+            return try SHA256Digest.hexFile(url)
+        }
+
+        let prefetched = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? engine.prefetch(m)
+            prefetched.signal()
+        }
+        XCTAssertEqual(hashing.wait(timeout: .now() + 2), .success)
+
+        let evicted = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? engine.evict(m, force: true)
+            evicted.signal()
+        }
+        XCTAssertEqual(evicted.wait(timeout: .now() + 0.2), .timedOut)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+
+        resumeHash.signal()
+        resumeHash.signal()
+        XCTAssertEqual(prefetched.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(evicted.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testPrefetchRefusesWhileTheImageLeaseIsHeld() throws {
+        let engine = try makeEngine()
+        var m = manifest("leased-prefetch")
+        let file = try cache(engine, m.imageId)
+        m.image.sha256 = try SHA256Digest.hexFile(file)
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        XCTAssertThrowsError(try engine.prefetch(m)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("is in use"))
+        }
+        lease.release()
+        let cached = try engine.prefetch(m)
+        XCTAssertEqual(cached.standardizedFileURL, file.standardizedFileURL)
+    }
+
+    func testPrefetchReusesAProtectedVerifiedCacheForAnActiveMount() throws {
+        var engine = try makeEngine()
+        var m = manifest("mounted-prefetch")
+        let file = try cache(engine, m.imageId)
+        m.image.sha256 = try SHA256Digest.hexFile(file)
+        let mountPoint = try mount(m.imageId)
+        let state = StateStore(engine.config.stateDir)
+        let fingerprint = try FileFingerprint.of(url: file)
+        try state.update { local in
+            local.apps[m.bundleId] = AppState(imageId: m.imageId, state: "running", mountPoint: mountPoint)
+            var cacheEntry = CacheEntry()
+            cacheEntry.verified = VerifiedStamp(sha256: m.image.plainSha256, fingerprint: fingerprint)
+            local.cache[m.imageId] = cacheEntry
+        }
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+        engine.hasherOverride = { _ in
+            XCTFail("Prefetch must reuse the verified mounted cache")
+            throw DisklesslyError.failure("unexpected hash")
+        }
+        let cached = try engine.prefetch(m)
+        XCTAssertEqual(cached.standardizedFileURL, file.standardizedFileURL)
+        XCTAssertNil(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+    }
+
+    func testPinDefersAChangeWhileAnUnownedImageLeaseIsHeld() throws {
+        let engine = try makeEngine()
+        let m = manifest("held-before-pin")
+        _ = try cache(engine, m.imageId)
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+        XCTAssertThrowsError(try engine.setPinned(m, pinned: true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("is in use"))
+        }
+        XCTAssertNil(StateStore(engine.config.stateDir).load().apps[m.bundleId])
+    }
+
+    func testPinReusesAProtectedVerifiedCacheForAnActiveMount() throws {
+        var engine = try makeEngine()
+        var m = manifest("mounted-pin")
+        let file = try cache(engine, m.imageId)
+        m.image.sha256 = try SHA256Digest.hexFile(file)
+        let mountPoint = try mount(m.imageId)
+        let state = StateStore(engine.config.stateDir)
+        let fingerprint = try FileFingerprint.of(url: file)
+        try state.update { local in
+            local.apps[m.bundleId] = AppState(imageId: m.imageId, state: "running", mountPoint: mountPoint)
+            var cacheEntry = CacheEntry()
+            cacheEntry.verified = VerifiedStamp(sha256: m.image.plainSha256, fingerprint: fingerprint)
+            local.cache[m.imageId] = cacheEntry
+        }
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+        engine.hasherOverride = { _ in
+            XCTFail("Pin must reuse the verified mounted cache")
+            throw DisklesslyError.failure("unexpected hash")
+        }
+        try engine.setPinned(m, pinned: true)
+        XCTAssertTrue(state.load().apps[m.bundleId]?.pinned == true)
+    }
+
+    #if os(macOS)
+    func testLaunchReusesTheSupervisedMountWithAHeldLease() throws {
+        var engine = try makeEngine()
+        let m = manifest("leased-launch")
+        let mounted = try mount(m.imageId)
+        let state = StateStore(engine.config.stateDir)
+        try state.setAppState(bundleId: m.bundleId, imageId: m.imageId, state: "running", mountPoint: mounted)
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+
+        let doc = root.appendingPathComponent("document.txt").path
+        let url = "https://example.com/document"
+        let arguments = ["--restore-window"]
+        var calls: [[String]] = []
+        engine.mountOpenOverride = { path, args in calls.append([path] + args) }
+        for busy in [true, false] {
+            if busy { fake.busy.insert(mounted) } else { fake.busy.remove(mounted) }
+            try engine.launch(m, documents: [doc], urls: [url], arguments: arguments, wait: true)
+            let app = URL(fileURLWithPath: mounted).resolvingSymlinksInPath().appendingPathComponent(m.image.appPathInVolume).path
+            let expected = OpenInvocation.arguments(app: app, documents: [doc], urls: [url], arguments: arguments, alreadyRunning: busy)
+            XCTAssertEqual(calls.last, expected.argv)
+        }
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(fake.detachCalls.isEmpty)
+        XCTAssertNil(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: CachePaths(cacheDir: engine.config.cacheDir, mountRoot: mountRoot.path).image(m.imageId).path))
+    }
+
+    func testLaunchCannotAttachWithAHeldLeaseAndNoLiveMount() throws {
+        var engine = try makeEngine()
+        let m = manifest("held-before-attach")
+        let mounted = try mount(m.imageId)
+        try StateStore(engine.config.stateDir).setAppState(bundleId: m.bundleId, imageId: m.imageId, state: "running", mountPoint: mounted)
+        fake.mounted.remove(mounted)
+        fake.listed = [mounted]
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+        engine.mountOpenOverride = { _, _ in XCTFail("Must not open a leftover mount folder") }
+        XCTAssertThrowsError(try engine.launch(m)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("is in use"))
+        }
+    }
+
+    func testDashboardLaunchReusesSupervisedMountWithAHeldLease() throws {
+        var engine = try makeEngine()
+        let m = manifest("dashboard-leased-launch")
+        let repo = URL(fileURLWithPath: engine.config.repoPath)
+        try LocalFolderBackend(root: repo).put("manifests/\(m.imageId).json", data: try m.encode())
+        let mounted = try mount(m.imageId)
+        try StateStore(engine.config.stateDir).setAppState(bundleId: m.bundleId, imageId: m.imageId, state: "running", mountPoint: mounted)
+        fake.busy.insert(mounted)
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        defer { lease.release() }
+
+        var openedCalls: [[String]] = []
+        engine.mountOpenOverride = { path, args in openedCalls.append([path] + args) }
+        var phases: [String] = []
+        try ManagementActions.live(engine).perform(.launch, m.name, UIJobOptions(), UIJobProgress({ phases.append($0) }))
+
+        XCTAssertEqual(openedCalls.count, 1)
+        XCTAssertEqual(phases.last, "running")
+        XCTAssertTrue(fake.detachCalls.isEmpty)
+        XCTAssertNil(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: CachePaths(cacheDir: engine.config.cacheDir, mountRoot: mountRoot.path).image(m.imageId).path))
+    }
+    #endif
+
     func testQuotaEvictionNeverTouchesPinned() throws {
         var engine = try makeEngine()
         engine.config.quotaBytes = 1
@@ -112,6 +347,43 @@ final class LifecycleTests: XCTestCase {
         _ = try engine.enforceCacheQuota(justUsed: nil, now: Date())
         XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: dropped.path))
+    }
+
+    func testQuotaRechecksMountedAndRunningAfterPlanning() throws {
+        var engine = try makeEngine()
+        engine.config.quotaBytes = 1
+        let m = manifest("target")
+        let target = try cache(engine, "target")
+        try StateStore(engine.config.stateDir).setAppState(bundleId: m.bundleId, imageId: m.imageId, state: "cached")
+        let stateDir = engine.config.stateDir
+        engine.cacheQuotaAfterPlanForTesting = {
+            let mounted = try? self.mount("target")
+            try? StateStore(stateDir).setAppState(
+                bundleId: m.bundleId,
+                imageId: m.imageId,
+                state: "running",
+                mountPoint: mounted
+            )
+        }
+
+        let result = try engine.enforceCacheQuota(justUsed: nil, now: Date())
+        XCTAssertTrue(result.plan.victims.contains(m.imageId))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertFalse(result.lines.contains { $0.contains("evicted cache \(m.imageId)") })
+    }
+
+    func testQuotaSkipsVictimWithHeldMountLease() throws {
+        var engine = try makeEngine()
+        engine.config.quotaBytes = 1
+        let m = manifest("leased-quota")
+        let target = try cache(engine, "leased-quota")
+        try StateStore(engine.config.stateDir).setAppState(bundleId: m.bundleId, imageId: m.imageId, state: "cached")
+        var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: engine.config.stateDir, name: m.imageId))
+
+        let result = try engine.enforceCacheQuota(justUsed: nil, now: Date())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertFalse(result.lines.contains { $0.contains("evicted cache \(m.imageId)") })
+        lease.release()
     }
 
     // MARK: detach

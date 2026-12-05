@@ -396,13 +396,22 @@ public final class RestoreCoordinator {
     }
 
     public func launch(_ manifest: ImageManifest, documents: [String], urls: [String], arguments: [String], wait: Bool) throws {
+        try launch(manifest, documents: documents, urls: urls, arguments: arguments, wait: wait, prepareImage: nil)
+    }
+
+    func launch(_ manifest: ImageManifest, documents: [String], urls: [String], arguments: [String], wait: Bool, prepareImage: (() throws -> MountLease)?) throws {
         guard let cdhash = manifest.app.cdhash, let tree = manifest.app.treeHash, !cdhash.isEmpty, !tree.isEmpty else {
             throw DisklesslyError.integrity("restore manifest is missing app.cdhash or app.treeHash")
         }
-        if let journal = openJournal(manifest.bundleId), foreignOwnerAlive(journal) {
+        let forwarded = try withLock(manifest.bundleId) {
+            guard let journal = openJournal(manifest.bundleId), foreignOwnerAlive(journal) else { return false }
+            guard journal.phase == .active else {
+                throw DisklesslyError.busy("a restore transaction is in progress for \(manifest.bundleId)")
+            }
             try services.openApp(URL(fileURLWithPath: journal.dest), documents, urls, arguments, launchAlreadyRunning(journal))
-            return
+            return true
         }
+        if forwarded { return }
         let existing = try recover(appId: manifest.bundleId, wait: false, shortLived: false)
         switch existing {
         case .rejected(let message):
@@ -423,7 +432,7 @@ public final class RestoreCoordinator {
         }
         if let message = resolutionMessage(manifest.bundleId) { throw DisklesslyError.resolution(message) }
         let image = URL(fileURLWithPath: config.cacheDir).appendingPathComponent("images/\(manifest.imageId).dmg")
-        try forward(manifest, image: image)
+        try forward(manifest, image: image, prepareImage: prepareImage)
         if try runHooks("pre-launch", appId: manifest.bundleId) != 0 {
             try withJournal(manifest.bundleId) { journal in
                 journal.pendingOutcome = "rolledBack"
@@ -590,7 +599,7 @@ public final class RestoreCoordinator {
         return needs.mapValues { $0.foundation() }
     }
 
-    private func forward(_ manifest: ImageManifest, image: URL) throws {
+    private func forward(_ manifest: ImageManifest, image: URL, prepareImage: (() throws -> MountLease)?) throws {
         let dest = URL(fileURLWithPath: manifest.app.originalPath)
         let txid = "R-\(UUID().uuidString)"
         let staging = dest.deletingLastPathComponent().appendingPathComponent(".disklessly-staging").appendingPathComponent(txid)
@@ -625,6 +634,8 @@ public final class RestoreCoordinator {
             guard fm.isWritableFile(atPath: dest.deletingLastPathComponent().path) else {
                 throw DisklesslyError.unsupported("restore destination parent is not writable: \(dest.deletingLastPathComponent().path)")
             }
+            var imageLease = try prepareImage?()
+            defer { imageLease?.release() }
             try phasePrepared(&journal)
             // The journal's own copy, for a stub rebuild if the parked stub is lost.
             if let manifestData {

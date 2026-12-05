@@ -983,6 +983,8 @@ final class RestoreTransactionTests: XCTestCase {
         world.engine.restore.services.detachWatcher = true
         try world.launch(wait: false)
         world.trace.probe = .busy
+        var imageLease = try XCTUnwrap(MountLease.tryAcquire(stateDir: world.engine.config.stateDir, name: world.manifest.imageId))
+        defer { imageLease.release() }
         try world.engine.launch(world.manifest, documents: ["/tmp/x.txt"], wait: false)
         XCTAssertEqual(world.trace.opened.count, 2)
         XCTAssertEqual(world.trace.attached.count, 1)
@@ -990,6 +992,48 @@ final class RestoreTransactionTests: XCTestCase {
         XCTAssertEqual(world.trace.openedDocuments.last, ["/tmp/x.txt"])
         XCTAssertEqual(world.journals().first?.owner.pid, 4242)
         XCTAssertEqual(world.bundleID(at: world.dest), world.bundleID)
+    }
+
+    func testFreshRestoreLeasesTheImageThroughAttachAndReleasesBeforeOpen() throws {
+        let world = try RestoreWorld()
+        defer { world.cleanup() }
+        let stateDir = world.engine.config.stateDir
+        let imageId = world.manifest.imageId
+        let restore = world.engine.restore
+        let attach = restore.services.attach
+        let openApp = restore.services.openApp
+        restore.services.attach = { image, mount in
+            XCTAssertNil(MountLease.tryAcquire(stateDir: stateDir, name: imageId))
+            return try attach(image, mount)
+        }
+        restore.services.openApp = { url, documents, urls, arguments, alreadyRunning in
+            var lease = try XCTUnwrap(MountLease.tryAcquire(stateDir: stateDir, name: imageId))
+            lease.release()
+            try openApp(url, documents, urls, arguments, alreadyRunning)
+        }
+        try world.launch(wait: false)
+        XCTAssertEqual(world.trace.attached.count, 1)
+        XCTAssertEqual(world.trace.opened.count, 1)
+    }
+
+    func testDashboardLaunchForwardsActiveRestoreWithAHeldImageLease() throws {
+        let world = try RestoreWorld()
+        defer { world.cleanup() }
+        world.engine.restore.services.detachWatcher = true
+        try world.launch(wait: false)
+        world.trace.probe = .busy
+        var imageLease = try XCTUnwrap(MountLease.tryAcquire(stateDir: world.engine.config.stateDir, name: world.manifest.imageId))
+        defer { imageLease.release() }
+
+        var phases: [String] = []
+        let actions = ManagementActions.live(world.engine)
+        try actions.perform(.launch, world.manifest.name, UIJobOptions(), UIJobProgress({ phases.append($0) }))
+        try actions.perform(.restore, world.manifest.name, UIJobOptions(), UIJobProgress({ phases.append($0) }))
+
+        XCTAssertEqual(world.trace.opened.count, 3)
+        XCTAssertEqual(world.trace.attached.count, 1)
+        XCTAssertEqual(phases.last, "running")
+        XCTAssertNil(MountLease.tryAcquire(stateDir: world.engine.config.stateDir, name: world.manifest.imageId))
     }
 
     private func waitUntil(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {

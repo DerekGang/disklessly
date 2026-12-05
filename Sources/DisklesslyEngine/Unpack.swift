@@ -60,7 +60,11 @@ extension DisklesslyEngine {
             if appDataStore.record(manifest.bundleId).state == .offloaded {
                 throw DisklesslyError.usage("\(manifest.name)'s data is in the repo; a copy elsewhere would open without it. Run disklessly data disable \(manifest.name) first.")
             }
-            try unpackCopy(manifest, directory: directory)
+            // Prefetch and extract use the locked helper. Keep this outer boundary
+            // so eviction and launch cannot unlink the image between those steps.
+            try restore.withLock(manifest.bundleId) {
+                try unpackCopy(manifest, directory: directory)
+            }
             return
         }
         // Held from preflight through install, so a stub click (which takes the same
@@ -322,7 +326,9 @@ extension DisklesslyEngine {
         guard let tree = manifest.app.treeHash, let cdhash = manifest.app.cdhash else {
             throw DisklesslyError.integrity("unpack manifest is missing app.cdhash or app.treeHash")
         }
-        let image = try prefetch(manifest)
+        var imageLease = try requireCacheImageLease(manifest)
+        defer { imageLease.release() }
+        let image = try prefetchLocked(manifest)
         let mount = URL(fileURLWithPath: config.mountRoot).appendingPathComponent("unpack-\(UUID().uuidString)")
         // Keeps the orphan reaper off this mount while it is in use.
         var lease = MountLease.tryAcquire(stateDir: config.stateDir, name: mount.lastPathComponent)
