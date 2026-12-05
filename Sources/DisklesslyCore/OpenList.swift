@@ -255,7 +255,21 @@ public struct OpenListBackend: StorageBackend {
     }
 
     private func decodeAPIResponse(_ response: HTTPResponse, requireCode: Bool) throws -> APIResponse {
-        guard let object = try JSONSerialization.jsonObject(with: response.body) as? [String: Any] else {
+        // A reverse proxy or the server itself can answer an error (HTTP 413/500/502/504) with an empty, plain-text
+        // or HTML body instead of the AList JSON envelope. JSONSerialization would otherwise throw a raw
+        // NSCocoaErrorDomain error that escapes as exit code 1 instead of DisklesslyError.backend (exit code 4),
+        // dropping the HTTP status and breaking callers that classify backend failures by DisklesslyError (#86 P1).
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: response.body)
+        } catch {
+            let snippet = String(decoding: response.body.prefix(120), as: UTF8.self)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+            let detail = snippet.isEmpty ? "" : " body: \(snippet)"
+            throw DisklesslyError.backend("openlist returned invalid JSON (HTTP \(response.status))\(detail)")
+        }
+        guard let object = object as? [String: Any] else {
             throw DisklesslyError.backend("openlist returned a non-object body (HTTP \(response.status))")
         }
         let code: Int

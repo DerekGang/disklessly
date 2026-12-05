@@ -298,11 +298,14 @@ public struct WebDAVBackend: StorageBackend {
         let expected = try SHA256Digest.hexFile(file)
         var moved = false
         defer {
+            // The temp object exists only until the MOVE succeeds. Every failure path before `moved` (upload,
+            // expectation, hash verification, MOVE) removes it here exactly once; verify itself must not also
+            // DELETE on mismatch, or a hash failure would issue two DELETEs to the same temp URL (#86 review P0).
             if !moved { _ = try? call(method: "DELETE", url: tempURL, headers: [:], body: nil) }
         }
         let created = try callUpload(method: "PUT", url: tempURL, headers: headers, file: file)
         try expect(created, ok: [200, 201, 204])
-        try verify(url: tempURL, expected: expected, cleanupOnMismatch: true)
+        try verify(url: tempURL, expected: expected)
         let exclusive = WriteOnceScope.exclusive
         let response = try call(method: "MOVE", url: tempURL, headers: ["Destination": finalURL.absoluteString, "Overwrite": exclusive ? "F" : "T"], body: nil)
         if ![201, 204, 200].contains(response.status) {
@@ -312,7 +315,9 @@ public struct WebDAVBackend: StorageBackend {
             throw DisklesslyError.backend("webdav MOVE failed (HTTP \(response.status))")
         }
         moved = true
-        try verify(url: finalURL, expected: expected, cleanupOnMismatch: false)
+        // Post-MOVE verification reads the final object; a mismatch is reported as an integrity error without
+        // deleting the moved object (the MOVE was atomic and the temp bytes were already verified).
+        try verify(url: finalURL, expected: expected)
     }
 
     public func download(_ path: String, to destination: URL, offset: UInt64) throws -> ResumableFile {
@@ -418,13 +423,15 @@ public struct WebDAVBackend: StorageBackend {
         }
     }
 
-    private func verify(url: URL, expected: String, cleanupOnMismatch: Bool) throws {
+    /// Downloads `url` and compares its SHA-256 with `expected`. A mismatch throws `DisklesslyError.integrity`;
+    /// callers own cleanup of the verified object (the `put` temp cleanup defer removes the temp URL on any
+    /// pre-MOVE failure, and the post-MOVE final object is deliberately left in place for diagnosis).
+    private func verify(url: URL, expected: String) throws {
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("disklessly-verify-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: staging) }
         let response = try callDownload(method: "GET", url: url, headers: [:], to: staging)
         try expect(response, ok: [200])
         guard try SHA256Digest.hexFile(staging) == expected else {
-            if cleanupOnMismatch { _ = try? call(method: "DELETE", url: url, headers: [:], body: nil) }
             throw DisklesslyError.integrity("webdav upload hash does not match the bytes that were sent")
         }
     }
