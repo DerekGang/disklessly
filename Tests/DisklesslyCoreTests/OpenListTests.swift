@@ -170,6 +170,51 @@ final class OpenListTests: XCTestCase {
         XCTAssertEqual(transport.putCount, 0)
     }
 
+    // #86 follow-up (OpenList write-once scope narrowing): content-addressed paths are immutable by construction
+    // (the path embeds the sha256), so OpenList's non-atomic PUT + post-upload SHA verify is write-once enough for
+    // them even inside WriteOnceScope; only named/mutable paths keep the fail-closed guard.
+    func testContentAddressedPathsAreClassifiedImmutable() {
+        let sha = String(repeating: "a", count: 64)
+        let cases: [(String, Bool)] = [
+            ("files/objects/\(sha).bin", true),
+            ("files/objects/\(sha).tar.zst", true),
+            ("appdata/abc123/\(sha).tar.zst", true),
+            ("appdata/abc123/\(sha).tar.zst.dkli", true),
+            ("sessions/dev1/claude/proj/2026-12/segment-\(sha.prefix(8)).json.zst", true),
+            ("sessions/dev1/codex/seg-\(sha.prefix(8)).json.enc", true),
+            ("manifests/img-123.json", false),
+            ("images/img-123.dmg", false),
+            ("objects/x", false),
+            ("catalog/manifest.json", false),
+        ]
+        for (path, expected) in cases {
+            XCTAssertEqual(OpenListBackend.isContentAddressedPath(path), expected, "path=\(path)")
+        }
+    }
+
+    func testWriteOnceScopeAllowsContentAddressedUploadButKeepsNamedGuard() throws {
+        let transport = StatefulOpenListHTTP()
+        let backend = try openListBackend(transport)
+        let sha = "b" + String(repeating: "0", count: 63)
+        let contentPath = "files/objects/\(sha).bin"
+
+        // Content-addressed path inside the exclusive scope: the guard must not reject; the fake transport answers
+        // the PUT envelope and the subsequent verify GET returns the uploaded bytes (StatefulOpenListHTTP stores body).
+        try WriteOnceScope.run {
+            try backend.put(contentPath, data: Data("content-bytes".utf8))
+        }
+        XCTAssertEqual(transport.putCount, 1)
+        XCTAssertEqual(transport.object, Data("content-bytes".utf8))
+
+        // A named path with no existing object still fails closed before any upload.
+        let namedTransport = StatefulOpenListHTTP()
+        let namedBackend = try openListBackend(namedTransport)
+        XCTAssertThrowsError(try WriteOnceScope.run {
+            try namedBackend.put("manifests/img-1.json", data: Data("manifest".utf8))
+        })
+        XCTAssertEqual(namedTransport.putCount, 0)
+    }
+
     func testConcurrentWriteOnceClientsFailClosedBeforeUpload() throws {
         let transport = StatefulOpenListHTTP()
         let first = try openListBackend(transport)

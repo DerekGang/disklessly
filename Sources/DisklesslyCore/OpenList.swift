@@ -20,6 +20,43 @@ public struct OpenListBackend: StorageBackend {
     public let transport: any HTTPTransport
     public let secrets: any SecretStore
     public let secretAccount: String
+
+    /// Classifies a backend object path as content-addressed (immutable by construction).
+    ///
+    /// Covered shapes (all derive the object name from the SHA-256 of the bytes):
+    /// - `files/objects/<64-hex>.<bin|tar.zst>` and `files/chunks/...` (FilePlaceholder/ChunkedObjectManifest);
+    /// - `<dir>/<64-hex>.tar.zst[.dkli]` (AppData archives);
+    /// - session segments whose file name carries the 8-hex content prefix (`<name>-<sha8>.json.zst[.enc]`).
+    /// Named paths such as `manifests/<imageId>.json` or `images/<imageId>.dmg` return false and keep the
+    /// write-once fail-closed guard.
+    public static func isContentAddressedPath(_ path: String) -> Bool {
+        let normalized = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let last = normalized.last else { return false }
+        let lower = last.lowercased()
+        let hex64 = "0123456789abcdef"
+        func isHex(_ s: String, count: Int) -> Bool {
+            s.count == count && s.allSatisfy { hex64.contains($0.lowercased()) }
+        }
+        // files/objects/<sha64>.<ext>
+        if normalized.count >= 3, normalized[normalized.count - 2] == "objects" {
+            let stem = (lower as NSString).deletingPathExtension
+            if isHex(stem, count: 64) { return true }
+        }
+        // <dir>/<sha64>.tar.zst[.dkli] or <sha64>.<ext>
+        let baseStem = lower.hasSuffix(".dkli") ? String(lower.dropLast(5)) : lower
+        if baseStem.hasSuffix(".tar.zst") {
+            let stem = String(baseStem.dropLast(".tar.zst".count))
+            if isHex(stem, count: 64) { return true }
+        }
+        // Session segment file names: <plainName>-<sha8>.<ext...>
+        if let dash = lower.lastIndex(of: "-") {
+            let suffix = String(lower[lower.index(after: dash)...])
+            let shaPart = suffix.split(separator: ".").first.map(String.init) ?? ""
+            if isHex(shaPart, count: 8) { return true }
+        }
+        return false
+    }
+
     final class Session {
         var token: String?
     }
@@ -98,7 +135,14 @@ public struct OpenListBackend: StorageBackend {
     }
 
     public func put(_ path: String, file: URL) throws {
-        guard !WriteOnceScope.exclusive else {
+        // OpenList's /api/fs/put is a non-atomic overwrite (no conditional create), so inside the write-once
+        // scope a named/mutable path cannot be published safely: fail closed unless the object already exists with
+        // the same identity probe. Content-addressed paths are the exception: their path embeds the content
+        // hash (files/objects/<sha>.<kind>, <dir>/<sha>.tar.zst[.dkli], session segments <name>-<sha8>…), so a
+        // different bytes can never alias the same path and the post-upload SHA verify makes the PUT
+        // semantically write-once. This keeps the dominant pack/offload/session uploads working on OpenList while
+        // the manifest/image named paths keep the strict guard (#86 follow-up to the OpenList write-once decision).
+        if WriteOnceScope.exclusive, !Self.isContentAddressedPath(path) {
             if try stat(path) != nil {
                 throw WriteOnceConflict(path: path)
             }
