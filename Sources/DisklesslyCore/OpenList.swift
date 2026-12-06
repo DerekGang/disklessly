@@ -20,6 +20,43 @@ public struct OpenListBackend: StorageBackend {
     public let transport: any HTTPTransport
     public let secrets: any SecretStore
     public let secretAccount: String
+
+    /// Classifies a backend object path as content-addressed (immutable by construction).
+    ///
+    /// Covered shapes (all derive the object name from the SHA-256 of the bytes):
+    /// - `files/objects/<64-hex>.<bin|tar.zst>` and `files/chunks/...` (FilePlaceholder/ChunkedObjectManifest);
+    /// - `<dir>/<64-hex>.tar.zst[.dkli]` (AppData archives);
+    /// - session segments whose file name carries the 8-hex content prefix (`<name>-<sha8>.json.zst[.enc]`).
+    /// Named paths such as `manifests/<imageId>.json` or `images/<imageId>.dmg` return false and keep the
+    /// write-once fail-closed guard.
+    public static func isContentAddressedPath(_ path: String) -> Bool {
+        let normalized = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let last = normalized.last else { return false }
+        let lower = last.lowercased()
+        let hex64 = "0123456789abcdef"
+        func isHex(_ s: String, count: Int) -> Bool {
+            s.count == count && s.allSatisfy { hex64.contains($0.lowercased()) }
+        }
+        // files/objects/<sha64>.<ext>
+        if normalized.count >= 3, normalized[normalized.count - 2] == "objects" {
+            let stem = (lower as NSString).deletingPathExtension
+            if isHex(stem, count: 64) { return true }
+        }
+        // <dir>/<sha64>.tar.zst[.dkli] or <sha64>.<ext>
+        let baseStem = lower.hasSuffix(".dkli") ? String(lower.dropLast(5)) : lower
+        if baseStem.hasSuffix(".tar.zst") {
+            let stem = String(baseStem.dropLast(".tar.zst".count))
+            if isHex(stem, count: 64) { return true }
+        }
+        // Session segment file names: <plainName>-<sha8>.<ext...>
+        if let dash = lower.lastIndex(of: "-") {
+            let suffix = String(lower[lower.index(after: dash)...])
+            let shaPart = suffix.split(separator: ".").first.map(String.init) ?? ""
+            if isHex(shaPart, count: 8) { return true }
+        }
+        return false
+    }
+
     final class Session {
         var token: String?
     }
@@ -67,8 +104,9 @@ public struct OpenListBackend: StorageBackend {
         if let range {
             let body = try getResumable(path, offset: range.lowerBound)
             if body.restart {
-                let lo = min(Int(range.lowerBound), body.data.count)
-                let hi = min(Int(range.upperBound), body.data.count)
+                let count = UInt64(body.data.count)
+                let lo = Int(min(range.lowerBound, count))
+                let hi = Int(min(range.upperBound, count))
                 guard lo <= hi else { return Data() }
                 return body.data.subdata(in: lo..<hi)
             }
@@ -97,18 +135,42 @@ public struct OpenListBackend: StorageBackend {
     }
 
     public func put(_ path: String, file: URL) throws {
+        // OpenList's /api/fs/put is a non-atomic overwrite (no conditional create), so inside the write-once
+        // scope a named/mutable path cannot be published safely: fail closed unless the object already exists with
+        // the same identity probe. Content-addressed paths are the exception: their path embeds the content
+        // hash (files/objects/<sha>.<kind>, <dir>/<sha>.tar.zst[.dkli], session segments <name>-<sha8>…), so a
+        // different bytes can never alias the same path and the post-upload SHA verify makes the PUT
+        // semantically write-once. This keeps the dominant pack/offload/session uploads working on OpenList while
+        // the manifest/image named paths keep the strict guard (#86 follow-up to the OpenList write-once decision).
+        if WriteOnceScope.exclusive, !Self.isContentAddressedPath(path) {
+            if try stat(path) != nil {
+                throw WriteOnceConflict(path: path)
+            }
+            throw DisklesslyError.unsupported("openlist cannot create \(path) atomically; refusing a write-once upload")
+        }
         let remote = try remotePath(path)
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/")
         let encoded = remote.addingPercentEncoding(withAllowedCharacters: allowed) ?? remote
-        let response = try sendUpload(url: try api("/api/fs/put"), headers: [
+        let uploadHeaders = [
             "File-Path": encoded,
             "As-Task": "false",
             "Content-Type": "application/octet-stream",
             "Content-Length": String(try ChunkedIO.byteCount(file)),
-        ], file: file, authorized: true)
-        guard response.status == 200 else {
-            throw DisklesslyError.backend("openlist upload failed (HTTP \(response.status))")
+        ]
+        let response = try sendUpload(url: try api("/api/fs/put"), headers: uploadHeaders, file: file, authorized: true)
+        let envelope = try decodeAPIResponse(response, requireCode: true)
+        if envelope.code == 401 {
+            try login()
+            let retry = try sendUpload(url: try api("/api/fs/put"), headers: uploadHeaders, file: file, authorized: true)
+            let retried = try decodeAPIResponse(retry, requireCode: true)
+            guard retry.status == 200 && retried.code == 200 else {
+                throw apiFailure(path: "/api/fs/put", status: retry.status, response: retried)
+            }
+        } else {
+            guard response.status == 200 && envelope.code == 200 else {
+                throw apiFailure(path: "/api/fs/put", status: response.status, response: envelope)
+            }
         }
         try verify(path, expected: SHA256Digest.hexFile(file))
     }
@@ -198,7 +260,6 @@ public struct OpenListBackend: StorageBackend {
         defer { try? FileManager.default.removeItem(at: staging) }
         _ = try download(path, to: staging, offset: 0)
         guard try SHA256Digest.hexFile(staging) == expected else {
-            try? delete(path)
             throw DisklesslyError.integrity("openlist upload hash does not match the bytes that were sent")
         }
     }
@@ -206,12 +267,13 @@ public struct OpenListBackend: StorageBackend {
     private func rpc(path: String, body: [String: Any]) throws -> [String: Any] {
         let response = try call(path: path, body: body, allowMissing: false)
         guard response.code == 200 else {
-            throw DisklesslyError.backend("openlist \(path) failed (code \(response.code))")
+            throw apiFailure(path: path, status: response.status, response: response)
         }
         return response.object
     }
 
     private struct APIResponse {
+        var status: Int
         var code: Int
         var object: [String: Any]
     }
@@ -224,22 +286,54 @@ public struct OpenListBackend: StorageBackend {
             try login()
             response = try send(method: "POST", url: url, headers: ["Content-Type": "application/json"], body: data, authorized: true)
         }
-        guard let object = try JSONSerialization.jsonObject(with: response.body) as? [String: Any] else {
-            throw DisklesslyError.backend("openlist returned a non-object body (HTTP \(response.status))")
-        }
-        let code = (object["code"] as? NSNumber)?.intValue ?? response.status
-        if code == 401 {
+        let api = try decodeAPIResponse(response, requireCode: false)
+        if api.code == 401 {
             try login()
             let retry = try send(method: "POST", url: url, headers: ["Content-Type": "application/json"], body: data, authorized: true)
-            guard let again = try JSONSerialization.jsonObject(with: retry.body) as? [String: Any] else {
-                throw DisklesslyError.backend("openlist returned a non-object body")
-            }
-            return APIResponse(code: (again["code"] as? NSNumber)?.intValue ?? retry.status, object: again)
+            return try decodeAPIResponse(retry, requireCode: false)
         }
-        if !allowMissing && response.status != 200 && code != 200 {
-            throw DisklesslyError.backend("openlist \(path) failed (HTTP \(response.status))")
+        if !allowMissing && response.status != 200 && api.code != 200 {
+            throw apiFailure(path: path, status: response.status, response: api)
         }
-        return APIResponse(code: code, object: object)
+        return api
+    }
+
+    private func decodeAPIResponse(_ response: HTTPResponse, requireCode: Bool) throws -> APIResponse {
+        // A reverse proxy or the server itself can answer an error (HTTP 413/500/502/504) with an empty, plain-text
+        // or HTML body instead of the AList JSON envelope. JSONSerialization would otherwise throw a raw
+        // NSCocoaErrorDomain error that escapes as exit code 1 instead of DisklesslyError.backend (exit code 4),
+        // dropping the HTTP status and breaking callers that classify backend failures by DisklesslyError (#86 P1).
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: response.body)
+        } catch {
+            let snippet = String(decoding: response.body.prefix(120), as: UTF8.self)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+            let detail = snippet.isEmpty ? "" : " body: \(snippet)"
+            throw DisklesslyError.backend("openlist returned invalid JSON (HTTP \(response.status))\(detail)")
+        }
+        guard let object = object as? [String: Any] else {
+            throw DisklesslyError.backend("openlist returned a non-object body (HTTP \(response.status))")
+        }
+        let code: Int
+        if let value = object["code"] as? NSNumber {
+            code = value.intValue
+        } else if requireCode {
+            throw DisklesslyError.backend("openlist returned no JSON code (HTTP \(response.status))")
+        } else {
+            code = response.status
+        }
+        return APIResponse(status: response.status, code: code, object: object)
+    }
+
+    private func apiFailure(path: String, status: Int, response: APIResponse) -> DisklesslyError {
+        let message = (response.object["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = message.flatMap { $0.isEmpty ? nil : ": \($0)" } ?? ""
+        if status == 200 {
+            return DisklesslyError.backend("openlist \(path) failed (code \(response.code))\(detail)")
+        }
+        return DisklesslyError.backend("openlist \(path) failed (HTTP \(status), code \(response.code))\(detail)")
     }
 
     private func login() throws {
