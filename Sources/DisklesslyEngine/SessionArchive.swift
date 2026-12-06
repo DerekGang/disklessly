@@ -172,7 +172,6 @@ public enum SessionArchive {
             decisions.filter { $0.cold && picked($0.candidate.path) }.map(\.candidate),
             by: sort
         )
-        let totalBytes = cold.reduce(UInt64(0)) { $0 + $1.size }
         let skipped = decisions.filter { !$0.cold }.map { ($0.candidate.path, $0.reason) }
             + decisions.filter { $0.cold && !picked($0.candidate.path) }.map { ($0.candidate.path, "not selected") }
             + referencedSkips + restored
@@ -191,7 +190,7 @@ public enum SessionArchive {
             if live.failed { listingFailed = true }
             return listingFailed ? "reference check failed" : nil
         }
-        return try SessionTierV2.apply(config: config, backend: backend, now: now, cold: cold, skipped: skipped, secrets: secrets, encrypt: encrypt, isOpen: isOpen, beforeDelete: beforeDelete, afterIndexCommit: afterIndexCommit, referenced: stillReferenced, progress: progress)
+        return try SessionTierV2.apply(config: config, backend: backend, now: now, cold: cold, skipped: skipped, secrets: secrets, encrypt: encrypt, isOpen: isOpen, beforeDelete: beforeDelete, afterIndexCommit: afterIndexCommit, referenced: stillReferenced, progress: progress, sort: sort)
     }
 
     /// Archived (cold) sessions for the dashboard. It never runs the legacy JSON
