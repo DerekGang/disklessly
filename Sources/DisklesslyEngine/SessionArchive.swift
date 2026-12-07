@@ -143,7 +143,9 @@ public enum SessionArchive {
     /// deleted in this run (`reference check failed`).
     /// `requireRepoMarker` refuses `apply` (exit 4) unless the repo's `repo.json`
     /// answers, before anything is uploaded or deleted.
-    public static func tier(config: RuntimeConfig, backend: any StorageBackend, now: Date = Date(), apply: Bool = false, coldDays: Int? = nil, home: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment, tools: Set<String>? = nil, only: Set<String>? = nil, isOpen: (String) -> Bool = { _ in false }, secrets: (any SecretStore)? = nil, encrypt: Bool = false, beforeDelete: ((String) -> Void)? = nil, afterIndexCommit: (() throws -> Void)? = nil, exclusions: (() -> SessionExclusions)? = nil, requireRepoMarker: Bool = false, sort: SessionSort = .age, progress: ((SessionProgress) -> Void)? = nil) throws -> SessionReport {
+    /// `limit` (the CLI `sessions --limit N`) keeps only the first N cold candidates after `sort` ordering; the
+    /// rest are reported in `skipped` with reason `limit` so a batched run is observable in the JSON report.
+    public static func tier(config: RuntimeConfig, backend: any StorageBackend, now: Date = Date(), apply: Bool = false, coldDays: Int? = nil, home: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment, tools: Set<String>? = nil, only: Set<String>? = nil, isOpen: (String) -> Bool = { _ in false }, secrets: (any SecretStore)? = nil, encrypt: Bool = false, beforeDelete: ((String) -> Void)? = nil, afterIndexCommit: (() throws -> Void)? = nil, exclusions: (() -> SessionExclusions)? = nil, requireRepoMarker: Bool = false, sort: SessionSort = .age, limit: Int? = nil, progress: ((SessionProgress) -> Void)? = nil) throws -> SessionReport {
         let days = coldDays ?? config.sessionColdDays
         // Sessions named by running agents or herdr's layout count as referenced,
         // like `--exclude-from` entries. The scan runs again before each delete.
@@ -168,13 +170,26 @@ public enum SessionArchive {
         }
         let decisions = candidates.map { SessionTiering.decide($0, now: now, coldDays: days) }
         let picked = { (path: String) in only.map { $0.contains(path) } ?? true }
-        let cold = SessionTiering.sorted(
+        let orderedCold = SessionTiering.sorted(
             decisions.filter { $0.cold && picked($0.candidate.path) }.map(\.candidate),
             by: sort
         )
+        // `--limit N` batches the run: the first N in sort order are tiered; the remainder stay local and are
+        // reported as skipped so callers can plan the next batch. Applied after sorting so `--sort size --limit N`
+        // archives exactly the N largest sessions.
+        let cappedCold: [SessionCandidate]
+        let limitSkipped: [(String, String)]
+        if let limit, limit > 0, orderedCold.count > limit {
+            cappedCold = Array(orderedCold.prefix(limit))
+            limitSkipped = Array(orderedCold.suffix(orderedCold.count - limit)).map { ($0.path, "limit") }
+        } else {
+            cappedCold = orderedCold
+            limitSkipped = []
+        }
+        let cold = cappedCold
         let skipped = decisions.filter { !$0.cold }.map { ($0.candidate.path, $0.reason) }
             + decisions.filter { $0.cold && !picked($0.candidate.path) }.map { ($0.candidate.path, "not selected") }
-            + referencedSkips + restored
+            + referencedSkips + restored + limitSkipped
         guard apply else { return SessionReport(cold: cold.map(\.path), skipped: skipped, applied: false) }
         let outside = pathsOutsideRoots(candidates.map(\.path), roots: roots)
         if !outside.isEmpty {
