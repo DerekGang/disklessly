@@ -174,22 +174,34 @@ public enum SessionArchive {
             decisions.filter { $0.cold && picked($0.candidate.path) }.map(\.candidate),
             by: sort
         )
-        // `--limit N` batches the run: the first N in sort order are tiered; the remainder stay local and are
-        // reported as skipped so callers can plan the next batch. Applied after sorting so `--sort size --limit N`
-        // archives exactly the N largest sessions.
+        // The size cap is enforced again while snapshotting ("too large to tier" in SessionTierV2), but it must
+        // be excluded BEFORE the `--limit` cut. In `.size` order oversized transcripts sort first; if at least N
+        // of them occupied the first N slots, a prefix cut would hand every slot to files the apply path then
+        // skips while the eligible sessions are reported as `limit` and stay local — repeating the same batch
+        // archives nothing forever (#99 review P1). This mirrors SessionPlan, which filters the cap while
+        // building its cold list. Every other deterministic skip (open, recent, forbidden, referenced,
+        // recently restored, `only` selection) is already excluded above.
+        let sizeEligible = orderedCold.filter { $0.size <= config.sessionMaxFileBytes }
+        let tooLarge = orderedCold.filter { $0.size > config.sessionMaxFileBytes }
+        // `--limit N` batches the size-eligible candidates: the first N in sort order are tiered; the remainder
+        // stay local and are reported in `skipped` with reason `limit` so a batched run is observable in the
+        // JSON report. Applied after sorting so `--sort size --limit N` archives exactly the N largest
+        // tierable sessions.
         let cappedCold: [SessionCandidate]
         let limitSkipped: [(String, String)]
-        if let limit, limit > 0, orderedCold.count > limit {
-            cappedCold = Array(orderedCold.prefix(limit))
-            limitSkipped = Array(orderedCold.suffix(orderedCold.count - limit)).map { ($0.path, "limit") }
+        if let limit, limit > 0, sizeEligible.count > limit {
+            cappedCold = Array(sizeEligible.prefix(limit))
+            limitSkipped = Array(sizeEligible.suffix(sizeEligible.count - limit)).map { ($0.path, "limit") }
         } else {
-            cappedCold = orderedCold
+            cappedCold = sizeEligible
             limitSkipped = []
         }
         let cold = cappedCold
         let skipped = decisions.filter { !$0.cold }.map { ($0.candidate.path, $0.reason) }
             + decisions.filter { $0.cold && !picked($0.candidate.path) }.map { ($0.candidate.path, "not selected") }
-            + referencedSkips + restored + limitSkipped
+            + referencedSkips + restored
+            + tooLarge.map { ($0.path, "too large to tier") }
+            + limitSkipped
         guard apply else { return SessionReport(cold: cold.map(\.path), skipped: skipped, applied: false) }
         let outside = pathsOutsideRoots(candidates.map(\.path), roots: roots)
         if !outside.isEmpty {
