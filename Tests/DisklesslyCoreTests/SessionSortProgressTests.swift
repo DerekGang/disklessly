@@ -152,6 +152,18 @@ final class SessionSortProgressTests: XCTestCase {
         XCTAssertTrue(rig.sink.lines[0].contains("0/0"))
     }
 
+    // Daily review P2 on #99: a zero-total snapshot reported on every callback must not emit an unthrottled
+    // log line per callback; the degenerate state is announced once.
+    func testNonTTYRepeatedZeroTotalEmitsOnlyOneLine() {
+        let rig = makeReporter(isTTY: false)
+        let zero = SessionProgress(processed: 0, total: 0, bytesProcessed: 0, totalBytes: 0)
+        for _ in 0..<10 {
+            rig.reporter.report(zero)
+        }
+        XCTAssertEqual(rig.sink.lines.count, 1, "repeated zero-total callbacks must be throttled to one announcement")
+        XCTAssertTrue(rig.sink.lines[0].contains("0/0"))
+    }
+
     func testTTYWritesBarWithCarriageReturnAndClosesOnceOnCompletion() {
         let rig = makeReporter(isTTY: true)
         let r = rig.reporter

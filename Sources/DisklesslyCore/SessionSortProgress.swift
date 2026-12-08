@@ -126,6 +126,7 @@ public final class SessionProgressReporter {
     private var barDrawn = false
     private var lineClosed = false
     private var startAnnounced = false
+    private var zeroTotalAnnounced = false
     private var lastEmittedProcessed = 0
     private var lastEmittedAt: Date
 
@@ -159,7 +160,13 @@ public final class SessionProgressReporter {
 
         // Non-TTY: every emitted line is already newline-terminated.
         if progress.total == 0 {
-            write(progress.renderLogLine() + "\n")
+            // A degenerate zero-total snapshot can be reported repeatedly (e.g. an empty candidate set whose
+            // callback fires per stage); announce it once instead of emitting an unthrottled line per callback
+            // (daily review P2 on #99).
+            if !zeroTotalAnnounced {
+                zeroTotalAnnounced = true
+                write(progress.renderLogLine() + "\n")
+            }
             return
         }
         let completed = progress.processed >= progress.total
